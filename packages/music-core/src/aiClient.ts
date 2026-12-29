@@ -278,3 +278,122 @@ export async function requestByokCoaching(
   const res = await requestByokCoachingWithStatus(report, settings, proxyEndpoint, fetchImpl);
   return res.coach;
 }
+
+export interface VisionMarkingSuggestion {
+  id: string;
+  measure: number;
+  beat: number;
+  label: string;
+  detail: string;
+  confidence: number;
+}
+
+export async function requestByokVisionMarkings(
+  previewBase64: string,
+  settings: AppSettings,
+  proxyEndpoint = "/api/ai/proxy",
+  fetchImpl: typeof fetch = fetch
+): Promise<{ items: VisionMarkingSuggestion[]; error?: string }> {
+  const baseUrl = settings.ai.baseUrl.replace(/\/+$/, "");
+  const model = (settings.ai.visionModel || settings.ai.coachModel).trim();
+  if (!baseUrl || !model) {
+    return {
+      items: [],
+      error: "Configure a Vision Model and API key in Studio Settings to run VLM marking extraction.",
+    };
+  }
+  const preset = getProviderPreset(settings.ai.providerPreset);
+  const isAnthropic = preset.protocol === "anthropic";
+  const url = isAnthropic ? `${baseUrl}/messages` : `${baseUrl}/chat/completions`;
+  const prompt = [
+    "Inspect this sheet music page image and extract expressive markings that OMR often misses:",
+    "dynamics (pp, p, mp, mf, f, ff, cresc., dim., sfz), sustain pedal markings (Ped., *), tempo/expression text (dolce, rit., accel., legato), and fingerings.",
+    'Return ONLY valid JSON: {"markings": [{"measure": 1, "beat": 1, "label": "mf", "detail": "Right hand melody dynamic", "confidence": 0.9}]}.',
+  ].join(" ");
+
+  const payload = isAnthropic
+    ? {
+        model,
+        max_tokens: 900,
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "image",
+                source: { type: "base64", media_type: "image/jpeg", data: previewBase64 },
+              },
+              { type: "text", text: prompt },
+            ],
+          },
+        ],
+      }
+    : {
+        model,
+        temperature: 0.2,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: prompt },
+              {
+                type: "image_url",
+                image_url: {
+                  url: `data:image/jpeg;base64,${previewBase64}`,
+                  detail: settings.ai.visionDetail,
+                },
+              },
+            ],
+          },
+        ],
+      };
+
+  try {
+    const res = await fetchImpl(proxyEndpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url,
+        method: "POST",
+        protocol: preset.protocol,
+        apiKey: settings.ai.apiKey,
+        payload,
+      }),
+    });
+    if (!res.ok) {
+      return { items: [], error: `Vision provider returned HTTP ${res.status}` };
+    }
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+      content?: Array<{ type?: string; text?: string }>;
+    };
+    const rawText = isAnthropic
+      ? (data.content ?? []).map((b) => b.text ?? "").join("\n")
+      : data.choices?.[0]?.message?.content ?? "";
+    const start = rawText.indexOf("{");
+    const end = rawText.lastIndexOf("}");
+    if (start === -1 || end <= start) {
+      return { items: [], error: "Vision model did not return structured JSON markings." };
+    }
+    const parsed = JSON.parse(rawText.slice(start, end + 1)) as {
+      markings?: Array<Partial<VisionMarkingSuggestion>>;
+    };
+    const items: VisionMarkingSuggestion[] = (parsed.markings ?? [])
+      .filter((m) => m && typeof m.label === "string")
+      .slice(0, 40)
+      .map((m, idx) => ({
+        id: `vlm-${idx + 1}`,
+        measure: Math.max(1, Number(m.measure) || 1),
+        beat: Math.max(1, Number(m.beat) || 1),
+        label: String(m.label).trim(),
+        detail: String(m.detail || "Extracted via BYOK Vision LLM").trim(),
+        confidence: Math.max(0.1, Math.min(1.0, Number(m.confidence) || 0.85)),
+      }));
+    return { items };
+  } catch (err) {
+    return {
+      items: [],
+      error: err instanceof Error ? err.message : "Vision LLM request failed.",
+    };
+  }
+}

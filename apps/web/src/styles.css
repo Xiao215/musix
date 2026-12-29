@@ -1041,6 +1041,39 @@ textarea:focus-visible {
   color: var(--accent-brass);
 }
 
+.drill-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+}
+
+.overlay-strip {
+  padding: 10px 16px 12px;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.overlay-pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.kpi-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+}
+
 /* Spinner animation */
 @keyframes musix-spin {
   from {
@@ -1123,6 +1156,13 @@ textarea:focus-visible {
   gap: 12px;
 }
 
+.omr-preview-grid {
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
 /* Responsive Breakpoints (iPad & Mobile) */
 @media (max-width: 1180px) {
   .studio-layout {
@@ -1189,7 +1229,8 @@ textarea:focus-visible {
     border-bottom: 1px solid var(--border-hairline);
   }
   .form-grid-2,
-  .form-grid-2-1 {
+  .form-grid-2-1,
+  .omr-preview-grid {
     grid-template-columns: 1fr;
   }
 }

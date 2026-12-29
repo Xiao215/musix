@@ -24,6 +24,11 @@ interface ScoreViewerProps {
   showHeatmap: boolean;
   onToggleHeatmap: () => void;
   onToggleOverlay?: (overlayId: string, visible: boolean) => void;
+  onOverlayItemStatus?: (
+    overlayId: string,
+    itemId: string,
+    status: "accepted" | "rejected"
+  ) => void;
 }
 
 export function ScoreViewer({
@@ -37,6 +42,7 @@ export function ScoreViewer({
   showHeatmap,
   onToggleHeatmap,
   onToggleOverlay,
+  onOverlayItemStatus,
 }: ScoreViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const osmdRef = useRef<OSMDType | null>(null);
@@ -44,6 +50,7 @@ export function ScoreViewer({
   const [zoom, setZoom] = useState(defaultZoom);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [showQaPanel, setShowQaPanel] = useState(false);
+  const [expandedOverlays, setExpandedOverlays] = useState<Record<string, boolean>>({});
 
   // Respect settings defaultZoom updates cleanly
   useEffect(() => {
@@ -232,6 +239,109 @@ export function ScoreViewer({
         </div>
       ) : (
         <div ref={containerRef} className="osmd-canvas" />
+      )}
+
+      {edition.overlays.some((ov) => ov.visible && ov.items.length > 0) && (
+        <div className="overlay-strip" aria-label="Active Sheet Overlays">
+          {edition.overlays
+            .filter((ov) => ov.visible && ov.items.length > 0)
+            .map((ov) => {
+              const isExpanded = expandedOverlays[ov.id] ?? false;
+              const visibleItems = isExpanded ? ov.items : ov.items.slice(0, 16);
+              return (
+                <div key={ov.id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <span className="section-label">
+                      {ov.name} ({ov.items.length}) · {ov.source}
+                    </span>
+                    {ov.items.length > 16 && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() =>
+                          setExpandedOverlays((prev) => ({ ...prev, [ov.id]: !isExpanded }))
+                        }
+                      >
+                        {isExpanded ? "Show fewer" : `Show all (+${ov.items.length - 16})`}
+                      </button>
+                    )}
+                  </div>
+                  <div className="overlay-pill-row">
+                    {visibleItems.map((item) => {
+                      const bar = measureBreakdown.find((mb) => mb.measure === item.measure);
+                      return (
+                        <div
+                          key={item.id}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            padding: "4px 8px",
+                            borderRadius: 6,
+                            border: "1px solid var(--border-hairline)",
+                            background:
+                              item.status === "accepted"
+                                ? "var(--tone-good-bg)"
+                                : item.status === "rejected"
+                                ? "var(--bg-subtle)"
+                                : "var(--bg-surface)",
+                            opacity: item.status === "rejected" ? 0.55 : 1,
+                            fontSize: 12,
+                          }}
+                        >
+                          <button
+                            type="button"
+                            style={{
+                              border: "none",
+                              background: "transparent",
+                              padding: 0,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 5,
+                            }}
+                            onClick={() => onSelectMeasure(item.measure, bar?.startSec)}
+                            title={item.detail || item.label}
+                          >
+                            <span className="mono" style={{ fontWeight: 600 }}>
+                              m.{item.measure}
+                            </span>
+                            <span>{item.label}</span>
+                          </button>
+                          {item.status === "proposed" && onOverlayItemStatus && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                style={{ padding: "2px 6px", fontSize: 11 }}
+                                onClick={() => onOverlayItemStatus(ov.id, item.id, "accepted")}
+                              >
+                                Accept
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                style={{ padding: "2px 6px", fontSize: 11 }}
+                                onClick={() => onOverlayItemStatus(ov.id, item.id, "rejected")}
+                              >
+                                Ignore
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+        </div>
       )}
 
       {showHeatmap && measureBreakdown.length > 0 && (

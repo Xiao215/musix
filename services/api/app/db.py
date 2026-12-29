@@ -58,6 +58,7 @@ class EditionRow(Base):
     qa_issues_json: Mapped[str] = mapped_column(Text, default="[]")
     pitch_contour_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
     storage_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    source_storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)
     )
@@ -138,9 +139,18 @@ def get_session_factory(database_url: str | None = None) -> async_sessionmaker[A
 
 
 async def init_db_and_seed(database_url: str | None = None) -> None:
+    from sqlalchemy import text
+
     engine = get_engine(database_url)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if str(engine.url).startswith("sqlite"):
+            cols = (await conn.execute(text("PRAGMA table_info(editions)"))).fetchall()
+            col_names = {c[1] for c in cols}
+            if "source_storage_key" not in col_names:
+                await conn.execute(
+                    text("ALTER TABLE editions ADD COLUMN source_storage_key VARCHAR(512)")
+                )
 
     factory = get_session_factory(database_url)
     async with factory() as session:

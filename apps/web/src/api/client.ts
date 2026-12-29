@@ -168,3 +168,78 @@ export async function deletePracticeSession(sessionId: string): Promise<void> {
     await fetch(`/api/practice/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" })
   );
 }
+
+export interface OmrImportResponse {
+  work: WorkWithEditions;
+  edition: WorkWithEditions["editions"][number];
+  omr: {
+    pagesProcessed: number;
+    stavesDetected: number;
+    notesExtracted: number;
+    confidenceScore: number;
+    previewImageBase64: string;
+    diagnostics: string[];
+  };
+}
+
+export async function omrImportSheet(params: {
+  file: File;
+  title?: string;
+  composer?: string;
+  editionLabel?: string;
+  genreProfile?: string;
+}): Promise<OmrImportResponse> {
+  const form = new FormData();
+  form.append("file", params.file);
+  if (params.title) form.append("title", params.title);
+  if (params.composer) form.append("composer", params.composer);
+  if (params.editionLabel) form.append("editionLabel", params.editionLabel);
+  if (params.genreProfile) form.append("genreProfile", params.genreProfile);
+  return parseJsonOrThrow<OmrImportResponse>(
+    await fetch("/api/sheets/omr-import", { method: "POST", body: form })
+  );
+}
+
+export async function createEditionOverlay(
+  editionId: string,
+  payload: {
+    layerType: string;
+    name: string;
+    source: string;
+    items: Array<Record<string, unknown>>;
+  }
+): Promise<ScoreOverlayLayer> {
+  const data = await parseJsonOrThrow<{ overlay: ScoreOverlayLayer }>(
+    await fetch(`/api/editions/${encodeURIComponent(editionId)}/overlays`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+  );
+  return data.overlay;
+}
+
+export interface TrendsResponse {
+  points: Array<{
+    sessionId: string;
+    editionId: string;
+    workTitle: string;
+    createdAt: string;
+    overall: number;
+    pitch: number;
+    rhythm: number;
+    dynamics: number;
+    pedal: number;
+  }>;
+  summary: {
+    totalSessions: number;
+    averageOverall: number;
+    latestOverall: number;
+    deltaOverall: number;
+  };
+}
+
+export async function fetchPracticeTrends(editionId?: string): Promise<TrendsResponse> {
+  const qs = editionId ? `?editionId=${encodeURIComponent(editionId)}` : "";
+  return parseJsonOrThrow<TrendsResponse>(await fetch(`/api/practice/trends${qs}`));
+}

@@ -40,6 +40,7 @@ import {
   deleteWork,
   fetchEditionMusicXml,
   fetchPracticeSessions,
+  fetchPracticeTrends,
   fetchSettings,
   fetchWorks,
   patchOverlay,
@@ -47,9 +48,12 @@ import {
   saveSettings,
   uploadSheetFile,
   type StorageInfo,
+  type TrendsResponse,
 } from "./api/client";
 import { AnalysisInspector } from "./components/AnalysisInspector";
+import { ProgressTrendChart } from "./components/ProgressTrendChart";
 import { ScoreViewer } from "./components/ScoreViewer";
+import { SectionDrillBar } from "./components/SectionDrillBar";
 import { SettingsModal } from "./components/SettingsModal";
 import { UploadSheetModal } from "./components/UploadSheetModal";
 import { usePracticeCapture } from "./hooks/usePracticeCapture";
@@ -82,6 +86,12 @@ export function App() {
   const [activeSession, setActiveSession] = useState<PracticeSessionSummary | null>(null);
   const [selectedMeasure, setSelectedMeasure] = useState<number | null>(null);
   const [showHeatmap, setShowHeatmap] = useState(true);
+  const [trends, setTrends] = useState<TrendsResponse | null>(null);
+
+  // Section Drill Loop state
+  const [loopEnabled, setLoopEnabled] = useState(false);
+  const [loopStartMeasure, setLoopStartMeasure] = useState(1);
+  const [loopEndMeasure, setLoopEndMeasure] = useState(4);
 
   const [analyzing, setAnalyzing] = useState(false);
   const [coachingLoading, setCoachingLoading] = useState(false);
@@ -111,18 +121,29 @@ export function App() {
     setAudioDuration(0);
   };
 
+  const refreshTrends = useCallback(async () => {
+    try {
+      const tr = await fetchPracticeTrends();
+      setTrends(tr);
+    } catch {
+      // ignore non-critical trends error
+    }
+  }, []);
+
   const loadInitialData = useCallback(async () => {
     try {
-      const [settingsRes, worksList, allSessions] = await Promise.all([
+      const [settingsRes, worksList, allSessions, trendsRes] = await Promise.all([
         fetchSettings(),
         fetchWorks(),
         fetchPracticeSessions(),
+        fetchPracticeTrends(),
       ]);
       setSettings(settingsRes.settings);
       setStorageInfo(settingsRes.storageInfo);
       setShowHeatmap(settingsRes.settings.sheet.showPracticeHeatmap);
       setWorks(worksList);
       setSessions(allSessions);
+      setTrends(trendsRes);
       if (worksList.length > 0) {
         const firstWork = worksList[0];
         setSelectedWorkId(firstWork.id);
@@ -160,11 +181,14 @@ export function App() {
     );
   }, [activeWork, selectedEditionId]);
 
+  const [trendsEditionFilter, setTrendsEditionFilter] = useState<string>("");
+
+  const activeEditionIdForFetch = activeEdition?.id ?? "";
   useEffect(() => {
-    if (!activeEdition) return;
+    if (!activeEditionIdForFetch) return;
     let cancelled = false;
     setLoadingXml(true);
-    fetchEditionMusicXml(activeEdition.id)
+    fetchEditionMusicXml(activeEditionIdForFetch)
       .then((xml) => {
         if (!cancelled) setMusicXml(xml);
       })
@@ -177,13 +201,24 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeEdition]);
+  }, [activeEditionIdForFetch]);
 
   useEffect(() => {
     if (audioRef.current) {
       audioRef.current.playbackRate = playbackRate;
     }
   }, [playbackRate]);
+
+  const syncLoopFromSession = (session: PracticeSessionSummary | null) => {
+    setLoopEnabled(false);
+    if (session?.report?.weakestSection) {
+      setLoopStartMeasure(session.report.weakestSection.startMeasure);
+      setLoopEndMeasure(session.report.weakestSection.endMeasure);
+    } else {
+      setLoopStartMeasure(1);
+      setLoopEndMeasure(4);
+    }
+  };
 
   const handleSelectWork = (work: WorkWithEditions, editionId?: string) => {
     setSelectedWorkId(work.id);
@@ -195,6 +230,7 @@ export function App() {
     resetAudioTransport();
     const matchingSession = sessions.find((s) => s.editionId === nextEdId) ?? null;
     setActiveSession(matchingSession);
+    syncLoopFromSession(matchingSession);
   };
 
   const handleSelectSession = (session: PracticeSessionSummary, switchToStudio = false) => {
@@ -208,6 +244,7 @@ export function App() {
     setSelectedMeasure(null);
     setCoachingError(null);
     resetAudioTransport();
+    syncLoopFromSession(session);
     if (switchToStudio) setView("studio");
   };
 
@@ -244,6 +281,7 @@ export function App() {
       ]);
       setWorks(refreshedWorks);
       setSessions(refreshedSessions);
+      void refreshTrends();
       if (selectedWorkId === workId) {
         if (refreshedWorks[0]) {
           handleSelectWork(refreshedWorks[0]);
@@ -264,6 +302,7 @@ export function App() {
     try {
       await deletePracticeSession(sessionId);
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      void refreshTrends();
       if (activeSession?.id === sessionId) {
         setActiveSession(null);
         resetAudioTransport();
@@ -273,12 +312,59 @@ export function App() {
     }
   };
 
+  const handleOmrComplete = async (workId: string, editionId: string) => {
+    const refreshed = await fetchWorks();
+    setWorks(refreshed);
+    const createdWork = refreshed.find((w) => w.id === workId);
+    if (createdWork) {
+      handleSelectWork(createdWork, editionId);
+      setView("studio");
+    }
+  };
+
+  const updateOverlayInState = (updatedOverlay: EditionSummary["overlays"][number]) => {
+    setWorks((prev) =>
+      prev.map((w) => ({
+        ...w,
+        editions: w.editions.map((ed) =>
+          ed.id === updatedOverlay.editionId
+            ? {
+                ...ed,
+                overlays: ed.overlays.map((o) =>
+                  o.id === updatedOverlay.id ? updatedOverlay : o
+                ),
+              }
+            : ed
+        ),
+      }))
+    );
+  };
+
+  const handleOverlayItemStatus = async (
+    overlayId: string,
+    itemId: string,
+    status: "accepted" | "rejected"
+  ) => {
+    try {
+      const updated = await patchOverlay(overlayId, { itemId, status });
+      updateOverlayInState(updated);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : "Unable to update overlay status.");
+    }
+  };
+
   const recordCompletedSession = (session: PracticeSessionSummary) => {
     setActiveSession(session);
     setSessions((prev) => [session, ...prev.filter((s) => s.id !== session.id)]);
     setSelectedMeasure(null);
     setCoachingError(null);
+    if (session.report?.weakestSection) {
+      setLoopStartMeasure(session.report.weakestSection.startMeasure);
+      setLoopEndMeasure(session.report.weakestSection.endMeasure);
+    }
+    setLoopEnabled(false);
     resetAudioTransport();
+    void refreshTrends();
   };
 
   const handleMicToggle = async () => {
@@ -417,11 +503,10 @@ export function App() {
 
   const handleToggleOverlay = async (overlayId: string, visible: boolean) => {
     try {
-      await patchOverlay(overlayId, { visible });
-      const refreshed = await fetchWorks();
-      setWorks(refreshed);
-    } catch {
-      // ignore
+      const updated = await patchOverlay(overlayId, { visible });
+      updateOverlayInState(updated);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : "Unable to toggle overlay.");
     }
   };
 
@@ -760,7 +845,7 @@ export function App() {
                   </span>
                 </div>
 
-                {/* Engraved Vector Sheet Music + Measure Heatmap */}
+                {/* Engraved Vector Sheet Music + Overlays + Measure Heatmap */}
                 <ScoreViewer
                   edition={activeEdition}
                   musicXml={musicXml}
@@ -772,6 +857,37 @@ export function App() {
                   showHeatmap={showHeatmap}
                   onToggleHeatmap={() => setShowHeatmap((v) => !v)}
                   onToggleOverlay={handleToggleOverlay}
+                  onOverlayItemStatus={handleOverlayItemStatus}
+                />
+
+                {/* Section Drill Loop + WebAudio Metronome */}
+                <SectionDrillBar
+                  measureBreakdown={currentReport?.measureBreakdown ?? []}
+                  weakestSection={currentReport?.weakestSection ?? null}
+                  defaultBpm={activeEdition.tempoBpm}
+                  timeSignature={activeEdition.timeSignature}
+                  metronomeVolume={settings.audio.metronomeVolume}
+                  loopEnabled={loopEnabled}
+                  loopStartMeasure={loopStartMeasure}
+                  loopEndMeasure={loopEndMeasure}
+                  onChangeLoop={(enabled, startM, endM, autoPlay) => {
+                    setLoopEnabled(enabled);
+                    setLoopStartMeasure(startM);
+                    setLoopEndMeasure(endM);
+                    if (enabled && currentReport && audioRef.current) {
+                      const startBar = currentReport.measureBreakdown.find((m) => m.measure === startM);
+                      if (startBar) {
+                        audioRef.current.currentTime = startBar.startSec;
+                        setPlayTime(startBar.startSec);
+                        if (autoPlay) {
+                          void audioRef.current
+                            .play()
+                            .then(() => setIsPlaying(true))
+                            .catch(() => {});
+                        }
+                      }
+                    }
+                  }}
                 />
 
                 {/* Audio Playback Transport */}
@@ -780,9 +896,40 @@ export function App() {
                     <audio
                       ref={audioRef}
                       src={activeSession.audioUrl}
-                      onTimeUpdate={(e) => setPlayTime(e.currentTarget.currentTime)}
+                      onTimeUpdate={(e) => {
+                        const cur = e.currentTarget.currentTime;
+                        setPlayTime(cur);
+                        if (loopEnabled && currentReport) {
+                          const startBar = currentReport.measureBreakdown.find(
+                            (m) => m.measure === loopStartMeasure
+                          );
+                          const endBar = currentReport.measureBreakdown.find(
+                            (m) => m.measure === loopEndMeasure
+                          );
+                          if (startBar && endBar && cur >= endBar.endSec) {
+                            e.currentTarget.currentTime = startBar.startSec;
+                            setPlayTime(startBar.startSec);
+                          }
+                        }
+                      }}
                       onLoadedMetadata={(e) => setAudioDuration(e.currentTarget.duration || 0)}
-                      onEnded={() => setIsPlaying(false)}
+                      onEnded={(e) => {
+                        if (loopEnabled && currentReport) {
+                          const startBar = currentReport.measureBreakdown.find(
+                            (m) => m.measure === loopStartMeasure
+                          );
+                          if (startBar) {
+                            e.currentTarget.currentTime = startBar.startSec;
+                            setPlayTime(startBar.startSec);
+                            void e.currentTarget
+                              .play()
+                              .then(() => setIsPlaying(true))
+                              .catch(() => setIsPlaying(false));
+                            return;
+                          }
+                        }
+                        setIsPlaying(false);
+                      }}
                     />
                     <button
                       type="button"
@@ -876,12 +1023,12 @@ export function App() {
               <h2 className="page-title">Sheet Music Library</h2>
               <p style={{ margin: "4px 0 0", color: "var(--ink-secondary)" }}>
                 Canonical MusicXML editions grouped into Work trees, verified with static
-                music-theory QA.
+                music-theory QA and Hybrid OMR re-engraving.
               </p>
             </div>
             <button type="button" className="btn btn-primary" onClick={() => setUploadOpen(true)}>
               <Plus size={14} />
-              Import Sheet
+              Import / Scan Sheet
             </button>
           </div>
 
@@ -962,12 +1109,92 @@ export function App() {
       {/* VIEW 3: PRACTICE PROGRESS */}
       {view === "progress" && (
         <main className="page-container">
-          <div>
-            <h2 className="page-title">Practice History</h2>
-            <p style={{ margin: "4px 0 0", color: "var(--ink-secondary)" }}>
-              Track pitch fidelity, dynamic contrast, and sustain pedal clarity across sessions.
-            </p>
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "flex-end",
+              justifyContent: "space-between",
+              gap: 14,
+            }}
+          >
+            <div>
+              <h2 className="page-title">Practice History</h2>
+              <p style={{ margin: "4px 0 0", color: "var(--ink-secondary)" }}>
+                Track pitch fidelity, dynamic contrast, and sustain pedal clarity across sessions.
+              </p>
+            </div>
+            <select
+              aria-label="Filter progress by piece"
+              className="select"
+              style={{ width: "auto", minWidth: 220 }}
+              value={trendsEditionFilter}
+              onChange={async (e) => {
+                const edId = e.target.value;
+                setTrendsEditionFilter(edId);
+                try {
+                  const filtered = await fetchPracticeTrends(edId || undefined);
+                  setTrends(filtered);
+                } catch {
+                  // ignore
+                }
+              }}
+            >
+              <option value="">All Repertoire Pieces</option>
+              {works.flatMap((w) =>
+                w.editions.map((ed) => (
+                  <option key={ed.id} value={ed.id}>
+                    {w.title} — {ed.label}
+                  </option>
+                ))
+              )}
+            </select>
           </div>
+
+          {trends && trends.summary.totalSessions > 0 && (
+            <>
+              <div className="kpi-row">
+                <div className="surface-panel" style={{ padding: 16 }}>
+                  <div className="section-label">Total Sessions</div>
+                  <div className="mono" style={{ fontSize: 28, fontWeight: 600, marginTop: 4 }}>
+                    {trends.summary.totalSessions}
+                  </div>
+                </div>
+                <div className="surface-panel" style={{ padding: 16 }}>
+                  <div className="section-label">Average Score</div>
+                  <div className="mono" style={{ fontSize: 28, fontWeight: 600, marginTop: 4 }}>
+                    {Math.round(trends.summary.averageOverall)}
+                  </div>
+                </div>
+                <div className="surface-panel" style={{ padding: 16 }}>
+                  <div className="section-label">Latest Take</div>
+                  <div className="mono" style={{ fontSize: 28, fontWeight: 600, marginTop: 4 }}>
+                    {Math.round(trends.summary.latestOverall)}
+                  </div>
+                </div>
+                <div className="surface-panel" style={{ padding: 16 }}>
+                  <div className="section-label">Progress Delta</div>
+                  <div
+                    className="mono"
+                    style={{
+                      fontSize: 28,
+                      fontWeight: 600,
+                      marginTop: 4,
+                      color:
+                        trends.summary.deltaOverall >= 0
+                          ? "var(--tone-good)"
+                          : "var(--tone-bad)",
+                    }}
+                  >
+                    {trends.summary.deltaOverall >= 0 ? "+" : ""}
+                    {trends.summary.deltaOverall}
+                  </div>
+                </div>
+              </div>
+
+              <ProgressTrendChart points={trends.points} />
+            </>
+          )}
 
           {sessions.length === 0 ? (
             <div className="surface-panel empty-state">
@@ -1072,7 +1299,10 @@ export function App() {
 
       {uploadOpen && (
         <UploadSheetModal
+          settings={settings}
+          byokConfigured={byokConfigured}
           onUpload={handleUploadSheet}
+          onOmrComplete={handleOmrComplete}
           onClose={() => setUploadOpen(false)}
         />
       )}

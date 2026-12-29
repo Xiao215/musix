@@ -1,0 +1,24 @@
+{
+  "expo": {
+    "name": "Musix Piano Studio",
+    "slug": "musix-piano-studio",
+    "version": "0.1.0",
+    "orientation": "default",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "app.musix.studio",
+      "infoPlist": {
+        "NSMicrophoneUsageDescription": "Musix records your piano practice to evaluate dynamics, rhythm, and sustain pedaling.",
+        "NSCameraUsageDescription": "Musix photographs printed sheet music to re-engrave clean vector scores via OMR.",
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true
+        }
+      }
+    },
+    "android": {
+      "package": "app.musix.studio",
+      "permissions": ["RECORD_AUDIO", "CAMERA"]
+    }
+  }
+}

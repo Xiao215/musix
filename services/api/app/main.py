@@ -214,6 +214,8 @@ async def delete_work(work_id: str):
         edition_ids = [ed.id for ed in row.editions]
         for ed in row.editions:
             keys_to_delete.append(ed.storage_key)
+            if ed.source_storage_key:
+                keys_to_delete.append(ed.source_storage_key)
 
         if edition_ids:
             sess_rows = (
@@ -370,6 +372,238 @@ async def patch_overlay(overlay_id: str, req: OverlayPatchRequest):
         await session.commit()
         await session.refresh(overlay)
         return {"overlay": serialize_overlay(overlay)}
+
+
+VALID_OVERLAY_TYPES = {
+    "ai_pedal",
+    "reference_dynamics",
+    "reference_tempo",
+    "score_diff",
+    "fingering",
+    "practice_heatmap",
+}
+
+SCAN_MIME_BY_EXT: dict[str, str] = {
+    "pdf": "application/pdf",
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+}
+
+
+class CreateOverlayRequest(BaseModel):
+    layerType: str
+    name: str
+    source: str = "byok_vision"
+    visible: bool = True
+    items: list[dict]
+
+
+@app.post("/api/editions/{edition_id}/overlays")
+async def create_edition_overlay(edition_id: str, req: CreateOverlayRequest):
+    if req.layerType not in VALID_OVERLAY_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid layerType '{req.layerType}'. Must be one of: {', '.join(sorted(VALID_OVERLAY_TYPES))}.",
+        )
+    if len(req.items) > 200:
+        raise HTTPException(status_code=400, detail="Overlay cannot exceed 200 items.")
+
+    normalized_items = []
+    for idx, raw in enumerate(req.items):
+        if not isinstance(raw, dict):
+            continue
+        status_val = str(raw.get("status") or "proposed")
+        if status_val not in ("proposed", "accepted", "rejected"):
+            status_val = "proposed"
+        normalized_items.append(
+            {
+                "id": str(raw.get("id") or f"ov-item-{idx + 1}")[:64],
+                "measure": max(1, int(raw.get("measure") or 1)),
+                "beat": max(1.0, float(raw.get("beat") or 1.0)),
+                "label": str(raw.get("label") or "").strip()[:120],
+                "detail": str(raw.get("detail") or "").strip()[:300],
+                "confidence": float(raw["confidence"]) if raw.get("confidence") is not None else None,
+                "status": status_val,
+                "originalNote": raw.get("originalNote"),
+                "suggestedNote": raw.get("suggestedNote"),
+            }
+        )
+
+    factory = get_session_factory()
+    async with factory() as session:
+        edition = await session.get(EditionRow, edition_id)
+        if not edition:
+            raise HTTPException(status_code=404, detail="Edition not found")
+        overlay = OverlayRow(
+            id=f"ov-{uuid.uuid4().hex[:10]}",
+            edition_id=edition_id,
+            layer_type=req.layerType,
+            name=req.name.strip()[:255] or "Overlay Layer",
+            source=req.source.strip()[:128] or "musix",
+            visible=req.visible,
+            items_json=json.dumps(normalized_items),
+        )
+        session.add(overlay)
+        await session.commit()
+        await session.refresh(overlay)
+        return {"overlay": serialize_overlay(overlay)}
+
+
+@app.post("/api/sheets/omr-import")
+async def omr_import_sheet(
+    file: UploadFile = File(...),
+    title: str = Form(""),
+    composer: str = Form(""),
+    editionLabel: str = Form("OMR Clean Re-Engraving"),
+    genreProfile: str = Form("classical"),
+):
+    from services.mir_worker.omr_engine import run_omr_pipeline
+
+    raw_bytes = await _read_bounded_upload(file, MAX_AUDIO_UPLOAD_BYTES)
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded scan/PDF is empty")
+    filename = file.filename or "scan.png"
+    lower = filename.lower()
+    if not lower.endswith((".pdf", ".png", ".jpg", ".jpeg", ".webp")):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported OMR scan format (upload .pdf, .png, .jpg, .jpeg, or .webp).",
+        )
+
+    try:
+        omr = await asyncio.to_thread(
+            run_omr_pipeline, raw_bytes, filename, title.strip(), composer.strip()
+        )
+        parsed = await asyncio.to_thread(
+            parse_score_bytes, omr.musicxml_bytes, f"{title or filename}.musicxml"
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"OMR processing failed: {exc}") from exc
+
+    source_type = "pdf_omr" if lower.endswith(".pdf") else "image_omr"
+    work_id = f"work-{uuid.uuid4().hex[:10]}"
+    edition_id = f"ed-{uuid.uuid4().hex[:10]}"
+    xml_key = f"sheets/{work_id}/{edition_id}/canonical.musicxml"
+    scan_ext = Path(lower).suffix.lstrip(".") or "png"
+    scan_key = f"sheets/{work_id}/{edition_id}/source.{scan_ext}"
+    scan_mime = SCAN_MIME_BY_EXT.get(scan_ext, "application/octet-stream")
+
+    written_keys: list[str] = []
+    try:
+        await asyncio.to_thread(
+            storage.put_bytes,
+            xml_key,
+            omr.musicxml_bytes,
+            "application/vnd.recordare.musicxml+xml",
+        )
+        written_keys.append(xml_key)
+        await asyncio.to_thread(storage.put_bytes, scan_key, raw_bytes, scan_mime)
+        written_keys.append(scan_key)
+
+        factory = get_session_factory()
+        async with factory() as session:
+            work = WorkRow(
+                id=work_id,
+                title=title.strip() or parsed.title,
+                composer=composer.strip() or parsed.composer,
+                genre_profile=(
+                    genreProfile
+                    if genreProfile in ("classical", "pop_acg", "jazz", "contemporary")
+                    else "classical"
+                ),
+                difficulty="OMR Import",
+            )
+            session.add(work)
+
+            edition = EditionRow(
+                id=edition_id,
+                work_id=work.id,
+                label=editionLabel.strip() or "OMR Clean Re-Engraving",
+                source_type=source_type,
+                measure_count=parsed.measure_count,
+                key_signature=parsed.key_signature,
+                time_signature=parsed.time_signature,
+                tempo_bpm=parsed.tempo_bpm,
+                has_dynamics=len(parsed.dynamics) > 0,
+                has_pedal_markings=len(parsed.pedal_marks) > 0,
+                qa_score=parsed.qa_score,
+                qa_issues_json=json.dumps([i.to_dict() for i in parsed.qa_issues]),
+                pitch_contour_hash=parsed.pitch_contour_hash,
+                storage_key=xml_key,
+                source_storage_key=scan_key,
+            )
+            session.add(edition)
+            await session.commit()
+            reloaded_work = (
+                await session.execute(select(WorkRow).where(WorkRow.id == work.id))
+            ).scalar_one()
+            reloaded_ed = (
+                await session.execute(select(EditionRow).where(EditionRow.id == edition.id))
+            ).scalar_one()
+    except Exception:
+        for k in written_keys:
+            await asyncio.to_thread(storage.delete_key, k)
+        raise
+
+    return {
+        "work": serialize_work(reloaded_work),
+        "edition": serialize_edition(reloaded_ed),
+        "omr": {
+            "pagesProcessed": omr.pages_processed,
+            "stavesDetected": omr.staves_detected,
+            "notesExtracted": omr.notes_extracted,
+            "confidenceScore": omr.confidence_score,
+            "previewImageBase64": omr.preview_image_base64,
+            "diagnostics": omr.diagnostics,
+        },
+    }
+
+
+@app.get("/api/practice/trends")
+async def practice_trends(editionId: str | None = None):
+    factory = get_session_factory()
+    async with factory() as session:
+        # Query newest 100 sessions DESC, then reverse chronologically so newest takes are never dropped
+        stmt = select(PracticeSessionRow).order_by(desc(PracticeSessionRow.created_at))
+        if editionId:
+            stmt = stmt.where(PracticeSessionRow.edition_id == editionId)
+        rows = list(reversed((await session.execute(stmt.limit(100))).scalars().all()))
+
+        points = []
+        for r in rows:
+            rep = json.loads(r.report_json)
+            sc = rep.get("scores", {})
+            points.append(
+                {
+                    "sessionId": r.id,
+                    "editionId": r.edition_id,
+                    "workTitle": rep.get("workTitle", "Untitled"),
+                    "createdAt": r.created_at.isoformat(),
+                    "overall": float(sc.get("overall", r.overall_score)),
+                    "pitch": float(sc.get("pitch", 0)),
+                    "rhythm": float(sc.get("rhythm", 0)),
+                    "dynamics": float(sc.get("dynamics", 0)),
+                    "pedal": float(sc.get("pedal", 0)),
+                }
+            )
+
+        delta_overall = (
+            round(points[-1]["overall"] - points[0]["overall"], 1) if len(points) >= 2 else 0.0
+        )
+        avg_overall = (
+            round(sum(p["overall"] for p in points) / len(points), 1) if points else 0.0
+        )
+        return {
+            "points": points,
+            "summary": {
+                "totalSessions": len(points),
+                "averageOverall": avg_overall,
+                "latestOverall": points[-1]["overall"] if points else 0.0,
+                "deltaOverall": delta_overall,
+            },
+        }
 
 
 # ------------------------------------------------------------------

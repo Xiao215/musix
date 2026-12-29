@@ -161,4 +161,43 @@ describe("aiClient", () => {
     expect(callBody.url).toBe("https://api.anthropic.com/v1/messages");
     expect(callBody.protocol).toBe("anthropic");
   });
+
+  it("extracts Vision expressive markings via BYOK Vision LLM and handles HTTP errors", async () => {
+    const { requestByokVisionMarkings } = await import("./aiClient.js");
+    const mockFetch = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          choices: [
+            {
+              message: {
+                content:
+                  '```json\n{"markings":[{"measure":1,"beat":1,"label":"dolce","detail":"Expressive opening","confidence":0.92}]}\n```',
+              },
+            },
+          ],
+        }),
+      })
+      .mockResolvedValueOnce({ ok: false, status: 401 });
+
+    const okRes = await requestByokVisionMarkings(
+      "AAAA",
+      DEFAULT_APP_SETTINGS,
+      "/api/ai/proxy",
+      mockFetch as unknown as typeof fetch
+    );
+    expect(okRes.error).toBeUndefined();
+    expect(okRes.items).toHaveLength(1);
+    expect(okRes.items[0].label).toBe("dolce");
+
+    const errRes = await requestByokVisionMarkings(
+      "AAAA",
+      DEFAULT_APP_SETTINGS,
+      "/api/ai/proxy",
+      mockFetch as unknown as typeof fetch
+    );
+    expect(errRes.items).toHaveLength(0);
+    expect(errRes.error).toContain("401");
+  });
 });
