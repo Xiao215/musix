@@ -919,8 +919,56 @@ async def list_sessions(editionId: str | None = None):
         return {"sessions": out}
 
 
+def _range_audio_response(
+    data: bytes,
+    media_type: str,
+    request: Request,
+    cache_control: str = "private, no-cache",
+) -> Response:
+    """Serve audio bytes with full HTTP Range / 206 Partial Content support so browser seeking is instant and reliable."""
+    total = len(data)
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": cache_control,
+    }
+    range_header = request.headers.get("range") or request.headers.get("Range")
+    if not range_header or not range_header.lower().startswith("bytes=") or total == 0:
+        return Response(content=data, media_type=media_type, headers=base_headers)
+
+    spec = range_header.split("=", 1)[1].split(",", 1)[0].strip()
+    start_s, _, end_s = spec.partition("-")
+    try:
+        if start_s == "":
+            suffix_len = int(end_s)
+            start = max(0, total - suffix_len)
+            end = total - 1
+        else:
+            start = int(start_s)
+            end = int(end_s) if end_s else total - 1
+    except ValueError:
+        return Response(content=data, media_type=media_type, headers=base_headers)
+
+    if start < 0 or start >= total or end < start:
+        return Response(
+            status_code=416,
+            headers={**base_headers, "Content-Range": f"bytes */{total}"},
+        )
+    end = min(end, total - 1)
+    chunk = data[start : end + 1]
+    return Response(
+        content=chunk,
+        status_code=206,
+        media_type=media_type,
+        headers={
+            **base_headers,
+            "Content-Range": f"bytes {start}-{end}/{total}",
+            "Content-Length": str(len(chunk)),
+        },
+    )
+
+
 @app.get("/api/practice/sessions/{session_id}/audio")
-async def get_session_audio(session_id: str):
+async def get_session_audio(session_id: str, request: Request):
     factory = get_session_factory()
     async with factory() as session:
         row = await session.get(PracticeSessionRow, session_id)
@@ -930,9 +978,11 @@ async def get_session_audio(session_id: str):
             data = await asyncio.to_thread(storage.get_bytes, row.audio_storage_key)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Audio object missing") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Storage error: {exc}") from exc
         ext = Path(row.audio_storage_key).suffix.lstrip(".").lower()
         media = AUDIO_MIME_BY_EXT.get(ext, "audio/wav")
-        return Response(content=data, media_type=media)
+        return _range_audio_response(data, media, request, cache_control="private, max-age=3600")
 
 
 @app.delete("/api/practice/sessions/{session_id}")
@@ -951,7 +1001,7 @@ async def delete_session(session_id: str):
 
 
 # ------------------------------------------------------------------
-# Phase 3: Reference Audio A/B, Audio Refinement, Drafting, Sheet Judge & Open Catalog
+# Phase 3 & 5: Reference Audio A/B, Preview Plan, Auto-Annotate, Audio Refinement, Drafting & Catalog
 # ------------------------------------------------------------------
 
 
@@ -985,42 +1035,222 @@ def _synthesize_clean_reference_for_score(
     return audio_to_wav_bytes(audio, sr), perf_notes, pedals
 
 
-@app.get("/api/editions/{edition_id}/reference-audio")
-async def get_edition_reference_audio(edition_id: str):
-    """Synthesize (and LRU-cache) a clean studio reference WAV for A/B comparison against practice takes."""
+def _overlay_cache_signature(overlays: list[dict]) -> str:
+    parts: list[str] = []
+    for ov in overlays:
+        if not ov.get("visible", True):
+            continue
+        items_sig = ",".join(
+            f"{it.get('id')}:{it.get('status', 'proposed')}"
+            for it in (ov.get("items") or [])
+        )
+        parts.append(f"{ov.get('id')}:{ov.get('layerType')}:{items_sig}")
+    return "|".join(sorted(parts))
+
+
+@app.get("/api/editions/{edition_id}/preview-plan")
+async def get_edition_preview_plan(
+    edition_id: str,
+    hands: str = "both",
+    applyOverlays: bool = True,
+):
+    """Return exact measure timings, chord symbols, dynamic contour, and pedal status for synced live score preview."""
+    from services.mir_worker.piano_synth import build_preview_plan
+
+    clean_hands = hands if hands in ("both", "right", "left") else "both"
     factory = get_session_factory()
     async with factory() as session:
         edition = await session.get(EditionRow, edition_id)
         if not edition:
             raise HTTPException(status_code=404, detail="Edition not found")
-        cache_key = (edition.id, edition.storage_key)
-        cached = _REFERENCE_AUDIO_CACHE.get(cache_key)
-        if cached is not None:
-            _REFERENCE_AUDIO_CACHE.move_to_end(cache_key)
-            return Response(
-                content=cached,
-                media_type="audio/wav",
-                headers={"Cache-Control": "private, max-age=3600"},
-            )
+        work = await session.get(WorkRow, edition.work_id)
+        overlays = [serialize_overlay(ov) for ov in edition.overlays]
+        genre = work.genre_profile if work else "classical"
         try:
             xml_bytes = await asyncio.to_thread(storage.get_bytes, edition.storage_key)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Stored MusicXML missing") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Storage error: {exc}") from exc
+
+    def _plan():
+        parsed = parse_score_bytes(xml_bytes, f"{edition_id}.musicxml")
+        plan = build_preview_plan(
+            parsed,
+            overlays=overlays,
+            hands=clean_hands,
+            apply_overlays=applyOverlays,
+            genre_profile=genre,
+        )
+        return parsed, plan
+
+    try:
+        parsed, plan = await asyncio.to_thread(_plan)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Unable to build preview plan: {exc}") from exc
+
+    return {
+        "editionId": edition_id,
+        "hands": clean_hands,
+        "applyOverlays": applyOverlays,
+        "durationSec": round(plan.duration_sec, 3),
+        "keySignature": parsed.key_signature,
+        "timeSignature": parsed.time_signature,
+        "tempoBpm": parsed.tempo_bpm,
+        "usedOverlayPedals": plan.used_overlay_pedals,
+        "usedOverlayDynamics": plan.used_overlay_dynamics,
+        "usedOverlayTempos": plan.used_overlay_tempos,
+        "measureTimings": [mt.to_dict() for mt in plan.measure_timings],
+    }
+
+
+@app.get("/api/editions/{edition_id}/reference-audio")
+async def get_edition_reference_audio(
+    edition_id: str,
+    request: Request,
+    hands: str = "both",
+    applyOverlays: bool = True,
+):
+    """Synthesize (and LRU-cache) an expressive concert-piano preview WAV with HTTP Range seeking and no-cache invalidation."""
+    from services.mir_worker.piano_synth import build_preview_plan, synthesize_expressive_piano_wav
+
+    clean_hands = hands if hands in ("both", "right", "left") else "both"
+    factory = get_session_factory()
+    async with factory() as session:
+        edition = await session.get(EditionRow, edition_id)
+        if not edition:
+            raise HTTPException(status_code=404, detail="Edition not found")
+        work = await session.get(WorkRow, edition.work_id)
+        overlays = [serialize_overlay(ov) for ov in edition.overlays]
+        genre = work.genre_profile if work else "classical"
+        ov_sig = _overlay_cache_signature(overlays) if applyOverlays else "raw"
+        cache_key = (
+            edition.id,
+            f"{edition.storage_key}:{clean_hands}:{int(applyOverlays)}:{ov_sig}",
+        )
+        cached = _REFERENCE_AUDIO_CACHE.get(cache_key)
+        if cached is not None:
+            _REFERENCE_AUDIO_CACHE.move_to_end(cache_key)
+            return _range_audio_response(cached, "audio/wav", request, cache_control="private, no-cache")
+        try:
+            xml_bytes = await asyncio.to_thread(storage.get_bytes, edition.storage_key)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Stored MusicXML missing") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Storage error: {exc}") from exc
 
     def _build() -> bytes:
         parsed = parse_score_bytes(xml_bytes, f"{edition_id}.musicxml")
-        wav_bytes, _, _ = _synthesize_clean_reference_for_score(parsed)
-        return wav_bytes
+        plan = build_preview_plan(
+            parsed,
+            overlays=overlays,
+            hands=clean_hands,
+            apply_overlays=applyOverlays,
+            genre_profile=genre,
+        )
+        return synthesize_expressive_piano_wav(plan, sample_rate=22050)
 
-    wav_bytes = await asyncio.to_thread(_build)
+    try:
+        wav_bytes = await asyncio.to_thread(_build)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Unable to synthesize preview audio: {exc}") from exc
+
     _REFERENCE_AUDIO_CACHE[cache_key] = wav_bytes
     while len(_REFERENCE_AUDIO_CACHE) > _MAX_REF_AUDIO_CACHE:
         _REFERENCE_AUDIO_CACHE.popitem(last=False)
-    return Response(
-        content=wav_bytes,
-        media_type="audio/wav",
-        headers={"Cache-Control": "private, max-age=3600"},
-    )
+    return _range_audio_response(wav_bytes, "audio/wav", request, cache_control="private, no-cache")
+
+
+class AutoAnnotateRequest(BaseModel):
+    genreProfile: str | None = None
+
+
+@app.post("/api/sheets/{edition_id}/auto-annotate")
+async def auto_annotate_sheet_edition(
+    edition_id: str,
+    req: AutoAnnotateRequest | None = None,
+):
+    """Run music-theory & harmonic analysis to add style-appropriate sustain pedal, dynamics, rubato, and fingering overlays."""
+    from services.mir_worker.sheet_annotator import auto_annotate_score
+
+    factory = get_session_factory()
+    async with factory() as session:
+        edition = await session.get(EditionRow, edition_id)
+        if not edition:
+            raise HTTPException(status_code=404, detail="Edition not found")
+        work = await session.get(WorkRow, edition.work_id)
+        genre = (
+            req.genreProfile
+            if req and req.genreProfile in ("classical", "pop_acg", "jazz", "contemporary")
+            else (work.genre_profile if work else "classical")
+        )
+        try:
+            xml_bytes = await asyncio.to_thread(storage.get_bytes, edition.storage_key)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Stored MusicXML missing") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Storage error: {exc}") from exc
+
+    def _run_auto():
+        parsed = parse_score_bytes(xml_bytes, f"{edition_id}.musicxml")
+        return auto_annotate_score(parsed, xml_bytes, genre_profile=genre)  # type: ignore[arg-type]
+
+    try:
+        result = await asyncio.to_thread(_run_auto)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Auto-annotation failed: {exc}") from exc
+    source_tag = f"auto_theory:{genre}"
+    layer_specs = [
+        ("ai_pedal", "Smart Harmonic Pedal", result.ai_pedals),
+        ("reference_dynamics", "Phrase-Arc Dynamics", result.reference_dynamics),
+        ("reference_tempo", "Expressive Rubato & Breathing", result.reference_tempo),
+        ("fingering", "Leap & Apex Fingering Hints", result.fingerings),
+    ]
+
+    async with factory() as session:
+        ed = await session.get(EditionRow, edition_id)
+        if not ed:
+            raise HTTPException(status_code=404, detail="Edition not found")
+        existing_ovs = (
+            await session.execute(select(OverlayRow).where(OverlayRow.edition_id == edition_id))
+        ).scalars().all()
+        for ov in existing_ovs:
+            if ov.source.startswith("auto_theory:"):
+                await session.delete(ov)
+
+        for l_type, l_name, items in layer_specs:
+            if not items:
+                continue
+            ov = OverlayRow(
+                id=f"ov-{uuid.uuid4().hex[:10]}",
+                edition_id=edition_id,
+                layer_type=l_type,
+                name=l_name,
+                source=source_tag,
+                visible=True,
+                items_json=json.dumps(items),
+            )
+            session.add(ov)
+
+        await session.commit()
+        session.expire_all()
+        reloaded_ed = (
+            await session.execute(select(EditionRow).where(EditionRow.id == edition_id))
+        ).scalar_one()
+
+    return {
+        "edition": serialize_edition(reloaded_ed),
+        "pedalingStyle": result.pedaling_style,
+        "rationale": result.rationale,
+        "beforeQuality": result.before_quality,
+        "projectedAfterQuality": result.projected_after_quality,
+        "summary": {
+            "aiPedals": len(result.ai_pedals),
+            "referenceDynamics": len(result.reference_dynamics),
+            "referenceTempo": len(result.reference_tempo),
+            "fingerings": len(result.fingerings),
+        },
+    }
 
 
 @app.post("/api/sheets/{edition_id}/judge")

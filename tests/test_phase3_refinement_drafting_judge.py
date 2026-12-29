@@ -296,12 +296,13 @@ async def test_phase3_api_end_to_end_refinement_drafting_judge_and_catalog(tmp_p
         assert apply_data["appliedChanges"] >= 4
         assert apply_data["quality"]["overallScore"] > initial_quality + 10.0
 
-        # 7. Reference audio A/B endpoint (with Cache-Control) & XML ?download=1 header
+        # 7. Reference audio A/B endpoint (with no-cache + Accept-Ranges) & XML ?download=1 header
         new_ed_id = apply_data["edition"]["id"]
         aud_res = await client.get(f"/api/editions/{new_ed_id}/reference-audio")
         assert aud_res.status_code == 200
         assert aud_res.headers["content-type"].startswith("audio/wav")
-        assert "max-age=" in aud_res.headers.get("cache-control", "")
+        assert "no-cache" in aud_res.headers.get("cache-control", "")
+        assert aud_res.headers.get("accept-ranges") == "bytes"
         assert len(aud_res.content) > 4000
 
         dl_res = await client.get(f"/api/editions/{new_ed_id}/musicxml?download=1")

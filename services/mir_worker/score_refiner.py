@@ -665,27 +665,43 @@ def apply_refinements_to_musicxml(
         m_obj.insert(0.0, dynamics.Dynamic(label))
         applied_changes += 1
 
-    # 3. Apply accepted AI pedal marks to lower staff (or single staff)
+    # 3. Apply accepted AI pedal marks to lower staff (honoring multi-beat mid-bar pedal refreshes)
     lh_part = parts[-1]
+    pedals_by_bar: dict[int, list[float]] = defaultdict(list)
     for ped_item in accepted_pedals or []:
         target_m = int(ped_item.get("measure") or 0)
         if target_m < 1:
             continue
+        beat_pos = max(1.0, float(ped_item.get("beat") or 1.0))
+        if all(abs(beat_pos - b) >= 0.45 for b in pedals_by_bar[target_m]):
+            pedals_by_bar[target_m].append(beat_pos)
+
+    for target_m, beats in sorted(pedals_by_bar.items()):
         m_obj = lh_part.measure(target_m)
         if m_obj is None:
             continue
-        existing_texts = [
-            str(te.content).strip().lower()
+        existing_ped_offsets = [
+            float(te.offset)
             for te in m_obj.getElementsByClass(expressions.TextExpression)
+            if "ped" in str(te.content).strip().lower()
         ]
-        if any("ped" in t for t in existing_texts):
-            continue
-        m_obj.insert(0.0, expressions.TextExpression("Ped."))
         m_dur = float(m_obj.barDuration.quarterLength) if m_obj.barDuration else 4.0
-        m_obj.insert(max(0.5, m_dur - 0.5), expressions.TextExpression("*"))
-        applied_changes += 1
+        sorted_beats = sorted(beats)
+        for idx_b, beat_pos in enumerate(sorted_beats):
+            start_off = max(0.0, min(m_dur - 0.5, beat_pos - 1.0))
+            if any(abs(start_off - eo) < 0.45 for eo in existing_ped_offsets):
+                continue
+            next_off = (
+                max(start_off + 0.5, sorted_beats[idx_b + 1] - 1.0 - 0.25)
+                if idx_b + 1 < len(sorted_beats)
+                else max(start_off + 0.5, m_dur - 0.5)
+            )
+            m_obj.insert(start_off, expressions.TextExpression("Ped."))
+            m_obj.insert(next_off, expressions.TextExpression("*"))
+            existing_ped_offsets.append(start_off)
+            applied_changes += 1
 
-    # 4. Apply accepted Reference Tempo & Rubato markings
+    # 4. Apply accepted Reference Tempo & Rubato markings (beat-aware + deduplicated)
     for t_item in accepted_tempos or []:
         target_m = int(t_item.get("measure") or 0)
         if target_m < 1:
@@ -694,6 +710,7 @@ def apply_refinements_to_musicxml(
         if m_obj is None:
             continue
         label = str(t_item.get("label") or "").strip()
+        beat_off = max(0.0, float(t_item.get("beat") or 1.0) - 1.0)
         bpm_val = t_item.get("value")
         if target_m == 1 and bpm_val is not None:
             try:
@@ -706,14 +723,17 @@ def apply_refinements_to_musicxml(
                     continue
             except (TypeError, ValueError):
                 pass
-        if "rit." in label.lower():
-            m_obj.insert(0.0, expressions.TextExpression("rit."))
-            applied_changes += 1
-        elif "accel." in label.lower():
-            m_obj.insert(0.0, expressions.TextExpression("accel."))
-            applied_changes += 1
-        elif "a tempo" in label.lower():
-            m_obj.insert(0.0, expressions.TextExpression("a tempo"))
+        existing_texts = {
+            str(te.content).strip().lower()
+            for te in m_obj.getElementsByClass(expressions.TextExpression)
+        }
+        tag_to_add = (
+            "rit."
+            if "rit." in label.lower()
+            else ("accel." if "accel." in label.lower() else ("a tempo" if "a tempo" in label.lower() else ""))
+        )
+        if tag_to_add and tag_to_add not in existing_texts:
+            m_obj.insert(beat_off, expressions.TextExpression(tag_to_add))
             applied_changes += 1
 
     exporter = m21ToXml.GeneralObjectExporter(sc)

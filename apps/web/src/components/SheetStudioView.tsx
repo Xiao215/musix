@@ -12,29 +12,35 @@ import {
   Search,
   Sparkles,
   Trash2,
+  Volume2,
   Wand2,
   X,
 } from "lucide-react";
 import {
   GENRE_PROFILES,
   genreProfileLabel,
+  hashOverlayState,
   scoreTone,
   type EditionSummary,
   type GenreProfile,
   type OpenCatalogItem,
+  type PreviewHandsMode,
   type ScoreOverlayLayer,
   type SheetQualityReport,
   type WorkWithEditions,
 } from "@musix/music-core";
 import {
   applySheetRefinements,
+  autoAnnotateSheetEdition,
   draftSheetFromAudio,
   getEditionMusicXmlDownloadUrl,
+  getEditionReferenceAudioUrl,
   importCatalogEntry,
   judgeSheetEdition,
   refineSheetFromAudio,
   searchOpenCatalog,
   type AudioDraftResponse,
+  type AutoAnnotateResponse,
   type RefineSheetResponse,
 } from "../api/client";
 
@@ -202,6 +208,14 @@ export function SheetStudioView({
   const [refineError, setRefineError] = useState<string | null>(null);
   const [qualityReport, setQualityReport] = useState<SheetQualityReport | null>(null);
   const [refineSummary, setRefineSummary] = useState<RefineSheetResponse["summary"] | null>(null);
+  const [autoAnnotateInfo, setAutoAnnotateInfo] = useState<AutoAnnotateResponse | null>(null);
+  const [auditionHands, setAuditionHands] = useState<PreviewHandsMode>("both");
+  const [auditionWithOverlays, setAuditionWithOverlays] = useState(true);
+  const [auditionRev, setAuditionRev] = useState(0);
+  const selectedOverlayHash = useMemo(
+    () => hashOverlayState(selectedPair?.edition.overlays ?? []),
+    [selectedPair]
+  );
   const [expandedOverlays, setExpandedOverlays] = useState<Record<string, boolean>>({});
   const [newEditionLabel, setNewEditionLabel] = useState("Audio-Refined Clean Edition");
   const [includeDynamics, setIncludeDynamics] = useState(true);
@@ -250,6 +264,7 @@ export function SheetStudioView({
     setTargetEditionId(nextEditionId);
     setQualityReport(nextQuality);
     setRefineSummary(null);
+    setAutoAnnotateInfo(null);
     setApplySuccess(null);
     setRefineError(null);
     setExpandedOverlays({});
@@ -289,6 +304,28 @@ export function SheetStudioView({
     }
   };
 
+  const handleAutoAnnotate = async () => {
+    if (!effectiveTargetId) return;
+    setRefineBusy(true);
+    setRefineError(null);
+    setApplySuccess(null);
+    try {
+      const res = await autoAnnotateSheetEdition(
+        effectiveTargetId,
+        selectedPair?.work.genreProfile
+      );
+      setAutoAnnotateInfo(res);
+      setQualityReport(res.beforeQuality);
+      setAuditionWithOverlays(true);
+      setAuditionRev((v) => v + 1);
+      await onRefreshWorks();
+    } catch (err) {
+      setRefineError(err instanceof Error ? err.message : "Auto-annotation failed.");
+    } finally {
+      setRefineBusy(false);
+    }
+  };
+
   const handleRefine = async (useDemoReference: boolean) => {
     if (!effectiveTargetId) return;
     if (!useDemoReference && !refFile) {
@@ -298,6 +335,7 @@ export function SheetStudioView({
     setRefineBusy(true);
     setRefineError(null);
     setApplySuccess(null);
+    setAutoAnnotateInfo(null);
     try {
       const res = await refineSheetFromAudio({
         editionId: effectiveTargetId,
@@ -306,6 +344,8 @@ export function SheetStudioView({
       });
       setQualityReport(res.quality);
       setRefineSummary(res.summary);
+      setAuditionWithOverlays(true);
+      setAuditionRev((v) => v + 1);
       await onRefreshWorks();
     } catch (err) {
       setRefineError(err instanceof Error ? err.message : "Audio refinement failed.");
@@ -396,7 +436,9 @@ export function SheetStudioView({
     const ed: EditionSummary | undefined = selectedPair?.edition;
     if (!ed) return [];
     return ed.overlays.filter((ov) =>
-      ["score_diff", "reference_dynamics", "ai_pedal", "reference_tempo"].includes(ov.layerType)
+      ["score_diff", "reference_dynamics", "ai_pedal", "reference_tempo", "fingering"].includes(
+        ov.layerType
+      )
     );
   }, [selectedPair]);
 
@@ -404,6 +446,7 @@ export function SheetStudioView({
   const applicableAcceptedCount = useMemo(
     () =>
       refinementOverlays.reduce((acc, ov) => {
+        if (ov.layerType === "fingering") return acc;
         if (ov.layerType === "reference_dynamics" && !includeDynamics) return acc;
         if (ov.layerType === "ai_pedal" && !includePedals) return acc;
         if (ov.layerType === "reference_tempo" && !includeTempos) return acc;
@@ -415,6 +458,7 @@ export function SheetStudioView({
   const applicableProposedCount = useMemo(
     () =>
       refinementOverlays.reduce((acc, ov) => {
+        if (ov.layerType === "fingering") return acc;
         if (ov.layerType === "reference_dynamics" && !includeDynamics) return acc;
         if (ov.layerType === "ai_pedal" && !includePedals) return acc;
         if (ov.layerType === "reference_tempo" && !includeTempos) return acc;
@@ -522,7 +566,7 @@ export function SheetStudioView({
             <div
               style={{
                 display: "grid",
-                gridTemplateColumns: "repeat(auto-fill, minmax(310px, 1fr))",
+                gridTemplateColumns: "repeat(auto-fill, minmax(min(300px, 100%), 1fr))",
                 gap: 14,
               }}
             >
@@ -625,7 +669,7 @@ export function SheetStudioView({
         >
           <div className="surface-panel" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-end" }}>
-              <div style={{ flex: "1 1 280px" }}>
+              <div style={{ flex: "1 1 260px", minWidth: 0, maxWidth: "100%" }}>
                 <label className="field-label" htmlFor="refine-edition-select">
                   Target Sheet Edition
                 </label>
@@ -644,7 +688,7 @@ export function SheetStudioView({
                 </select>
               </div>
 
-              <div style={{ flex: "1 1 240px" }}>
+              <div style={{ flex: "1 1 220px", minWidth: 0, maxWidth: "100%" }}>
                 <label className="field-label" htmlFor="refine-audio-input">
                   Reference Performance Audio / MIDI (optional)
                 </label>
@@ -663,10 +707,19 @@ export function SheetStudioView({
                 type="button"
                 className="btn btn-primary"
                 disabled={refineBusy || !effectiveTargetId}
+                onClick={() => void handleAutoAnnotate()}
+              >
+                {refineBusy ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
+                Auto-Annotate Pedal &amp; Phrasing
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={refineBusy || !effectiveTargetId}
                 onClick={() => void handleRefine(false)}
               >
-                {refineBusy ? <Loader2 size={14} className="spin" /> : <Wand2 size={14} />}
-                Refine &amp; Judge vs Uploaded Audio
+                <Wand2 size={14} />
+                Refine vs Uploaded Audio
               </button>
               <button
                 type="button"
@@ -674,7 +727,7 @@ export function SheetStudioView({
                 disabled={refineBusy || !effectiveTargetId}
                 onClick={() => void handleRefine(true)}
               >
-                <Sparkles size={14} />
+                <Wand2 size={14} />
                 Run Studio Reference Refinement
               </button>
               <button
@@ -688,9 +741,94 @@ export function SheetStudioView({
               </button>
             </div>
 
+            {/* Inline Concert-Piano Preview Audition (Hear Raw Score vs With Pedal & Dynamics Overlays!) */}
+            {effectiveTargetId && (
+              <div className="audition-strip">
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <span
+                    className="section-label"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+                  >
+                    <Volume2 size={13} />
+                    Preview Sheet Audio
+                  </span>
+                  <div className="ab-audio-toggle" role="group" aria-label="Preview hands">
+                    {(["both", "right", "left"] as const).map((h) => (
+                      <button
+                        key={h}
+                        type="button"
+                        aria-pressed={auditionHands === h}
+                        className={`ab-audio-btn ${auditionHands === h ? "active" : ""}`}
+                        onClick={() => setAuditionHands(h)}
+                      >
+                        {h === "both" ? "Both Hands" : h === "right" ? "RH Only" : "LH Only"}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="ab-audio-toggle" role="group" aria-label="Audition overlays">
+                    <button
+                      type="button"
+                      aria-pressed={auditionWithOverlays}
+                      className={`ab-audio-btn ${auditionWithOverlays ? "active" : ""}`}
+                      onClick={() => setAuditionWithOverlays(true)}
+                    >
+                      With AI Pedal &amp; Dyn
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={!auditionWithOverlays}
+                      className={`ab-audio-btn ${!auditionWithOverlays ? "active" : ""}`}
+                      onClick={() => setAuditionWithOverlays(false)}
+                    >
+                      Raw Score Only
+                    </button>
+                  </div>
+                </div>
+                <audio
+                  key={`${effectiveTargetId}-${auditionHands}-${auditionWithOverlays}-${auditionRev}-${selectedOverlayHash}`}
+                  controls
+                  preload="none"
+                  style={{ height: 34, width: "100%", maxWidth: 420 }}
+                  src={getEditionReferenceAudioUrl(effectiveTargetId, {
+                    hands: auditionHands,
+                    applyOverlays: auditionWithOverlays,
+                    revision: `${auditionRev}-${selectedOverlayHash}`,
+                  })}
+                />
+              </div>
+            )}
+
             {refineError && (
               <div className="alert-banner error">
                 <span>{refineError}</span>
+              </div>
+            )}
+
+            {autoAnnotateInfo && (
+              <div className="surface-panel" style={{ background: "var(--bg-canvas)", padding: 14, display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <div>
+                    <span className="section-label">Music-Theory Auto-Annotation</span>
+                    <div style={{ fontWeight: 600, fontSize: 14, marginTop: 2 }}>
+                      {autoAnnotateInfo.pedalingStyle}
+                    </div>
+                  </div>
+                  <span className="badge badge-good mono">
+                    Quality {Math.round(autoAnnotateInfo.beforeQuality.overallScore)} → Projected{" "}
+                    {Math.round(autoAnnotateInfo.projectedAfterQuality.overallScore)}/100
+                  </span>
+                </div>
+                <ul className="editorial-list" style={{ margin: 0 }}>
+                  {autoAnnotateInfo.rationale.map((line, i) => (
+                    <li key={i}>{line}</li>
+                  ))}
+                </ul>
+                <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                  Proposed: {autoAnnotateInfo.summary.aiPedals} pedal mark(s) ·{" "}
+                  {autoAnnotateInfo.summary.referenceDynamics} dynamic(s) ·{" "}
+                  {autoAnnotateInfo.summary.referenceTempo} rubato cue(s) ·{" "}
+                  {autoAnnotateInfo.summary.fingerings} fingering hint(s). Use the Preview Player above to hear Raw Score vs. With AI Pedal &amp; Dyn!
+                </div>
               </div>
             )}
 
@@ -836,7 +974,7 @@ export function SheetStudioView({
               </div>
 
               <div className="apply-refinements-bar">
-                <div style={{ flex: "1 1 220px" }}>
+                <div style={{ flex: "1 1 220px", minWidth: 0, maxWidth: "100%" }}>
                   <label className="field-label" htmlFor="new-refined-label">
                     New Edition Name
                   </label>
@@ -1100,7 +1238,7 @@ export function SheetStudioView({
         >
           <div className="surface-panel" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
-              <div style={{ position: "relative", flex: "1 1 260px" }}>
+              <div style={{ position: "relative", flex: "1 1 240px", minWidth: 0, maxWidth: "100%" }}>
                 <Search
                   size={14}
                   aria-hidden="true"
@@ -1125,7 +1263,7 @@ export function SheetStudioView({
               <select
                 aria-label="Filter catalog genre"
                 className="select"
-                style={{ width: "auto", minWidth: 160 }}
+                style={{ width: "auto", minWidth: 160, maxWidth: "100%" }}
                 value={catalogGenre}
                 onChange={(e) => setCatalogGenre(e.target.value)}
               >
@@ -1185,7 +1323,7 @@ export function SheetStudioView({
             <div
               style={{
                 display: "grid",
-                gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))",
+                gridTemplateColumns: "repeat(auto-fill, minmax(min(300px, 100%), 1fr))",
                 gap: 14,
               }}
             >

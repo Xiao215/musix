@@ -119,3 +119,28 @@ export function findWeakestMeasureWindow(
     averageScore: Math.round(bestAvg * 10) / 10,
   };
 }
+
+export function hashOverlayState(
+  overlays: Array<{
+    id: string;
+    visible: boolean;
+    items: Array<{ id: string; status?: string }>;
+  }>
+): string {
+  const sig = overlays
+    .map(
+      (ov) =>
+        `${ov.id}:${ov.visible ? "1" : "0"}:${ov.items
+          .map((it) => `${it.id}:${it.status ?? "proposed"}`)
+          .join(",")}`
+    )
+    .sort()
+    .join("|");
+  let h = 0x811c9dc5;
+  for (let i = 0; i < sig.length; i += 1) {
+    h ^= sig.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(36);
+}
+

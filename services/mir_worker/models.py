@@ -50,6 +50,7 @@ class ScoreMeasure:
     expected_quarters: float
     actual_quarters: float
     harmony_pitch_classes: list[int] = field(default_factory=list)
+    harmony_label: str = ""
     is_harmony_change: bool = False
     expected_dynamic: str | None = None
     pedal_expected: bool = False

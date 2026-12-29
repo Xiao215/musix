@@ -147,19 +147,29 @@ def parse_music21_score(
             tempo_bpm = float(mm.number)
             break
 
-    # Key & Time Signature extraction
+    # Key & Time Signature extraction (preserve explicit Key mode like D minor / A minor!)
     key_sig = "C major"
     for ks in s.recurse().getElementsByClass(key.KeySignature):
         try:
-            k_obj = ks.asKey()
-            key_sig = f"{k_obj.tonic.name} {k_obj.mode}"
+            if isinstance(ks, key.Key):
+                k_obj = ks
+            else:
+                k_obj = ks.asKey()
+                # If raw <fifths> lacks <mode>, disambiguate relative major/minor via Krumhansl analysis
+                try:
+                    k_est = s.analyze("key")
+                    if getattr(k_est, "sharps", None) == ks.sharps:
+                        k_obj = k_est
+                except Exception:
+                    pass
+            key_sig = f"{k_obj.tonic.name.replace('-', 'b')} {k_obj.mode}"
             break
         except Exception:
             pass
     else:
         try:
             k_est = s.analyze("key")
-            key_sig = f"{k_est.tonic.name} {k_est.mode}"
+            key_sig = f"{k_est.tonic.name.replace('-', 'b')} {k_est.mode}"
         except Exception:
             pass
 
@@ -355,6 +365,68 @@ def parse_music21_score(
     for n in raw_notes:
         notes_by_measure[n.measure].append(n)
 
+    def _infer_harmony_label(bar_notes: list[ScoreNote], k_sig: str) -> str:
+        if not bar_notes:
+            return ""
+        import re as _re
+
+        norm_k = k_sig.strip().lower()
+        use_flats = "#" not in norm_k and (
+            bool(_re.match(r"^[a-g]b\b", norm_k))
+            or "-" in norm_k
+            or norm_k in ("f major", "d minor", "g minor", "c minor", "f minor")
+        )
+        names = (
+            ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
+            if use_flats
+            else ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+        )
+        # Weight pitch classes by duration, favoring bass/LH notes as root candidates
+        pc_weights: dict[int, float] = defaultdict(float)
+        lh_notes = [n for n in bar_notes if n.hand == "left"]
+        bass_note = min(lh_notes or bar_notes, key=lambda n: (n.beat, n.midi))
+        bass_pc = bass_note.midi % 12
+        for n in bar_notes:
+            w = max(0.25, n.duration_quarters) * (1.6 if n.hand == "left" else 1.0)
+            pc_weights[n.midi % 12] += w
+
+        # (suffix, chord_intervals, required_color_intervals, bonus_when_complete)
+        templates: list[tuple[str, set[int], set[int], float]] = [
+            ("", {0, 4, 7}, set(), 0.04),
+            ("m", {0, 3, 7}, set(), 0.04),
+            ("7", {0, 4, 7, 10}, {10}, 0.14),
+            ("maj7", {0, 4, 7, 11}, {11}, 0.14),
+            ("m7", {0, 3, 7, 10}, {10}, 0.14),
+            ("add9", {0, 2, 4, 7}, {2}, 0.12),
+            ("sus4", {0, 5, 7}, {5}, -0.04),
+            ("dim", {0, 3, 6}, {6}, -0.06),
+        ]
+        present = set(pc_weights.keys())
+        total_w = sum(pc_weights.values()) or 1.0
+        best_label = names[bass_pc]
+        best_score = -999.0
+        for root_pc in range(12):
+            for suffix, ivs, req_ivs, bonus in templates:
+                # Never assign a 7th/9th/sus/dim label unless its defining color tone is actually in the bar
+                req_pcs = {(root_pc + iv) % 12 for iv in req_ivs}
+                if req_pcs and not req_pcs.issubset(present):
+                    continue
+                chord_pcs = {(root_pc + iv) % 12 for iv in ivs}
+                matched_w = sum(pc_weights.get(pc, 0.0) for pc in chord_pcs)
+                coverage = len(chord_pcs & present) / len(chord_pcs)
+                root_bonus = 0.28 if root_pc == bass_pc else 0.0
+                eff_bonus = bonus if coverage >= 0.99 else 0.0
+                score_val = (matched_w / total_w) + 0.45 * coverage + root_bonus + eff_bonus
+                if score_val > best_score:
+                    best_score = score_val
+                    slash = (
+                        f"/{names[bass_pc]}"
+                        if root_pc != bass_pc and bass_pc in chord_pcs and len(present) >= 3
+                        else ""
+                    )
+                    best_label = f"{names[root_pc]}{suffix}{slash}"
+        return best_label
+
     measures: list[ScoreMeasure] = []
     prev_pcs: set[int] = set()
     for m_num in all_measure_nums:
@@ -382,6 +454,7 @@ def parse_music21_score(
                 expected_quarters=exp_q,
                 actual_quarters=measure_actual_dur.get(m_num, exp_q),
                 harmony_pitch_classes=pcs,
+                harmony_label=_infer_harmony_label(m_notes, key_sig),
                 is_harmony_change=is_change,
                 expected_dynamic=exp_dyn,
                 pedal_expected=ped_exp,

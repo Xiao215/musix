@@ -244,8 +244,63 @@ export async function fetchPracticeTrends(editionId?: string): Promise<TrendsRes
   return parseJsonOrThrow<TrendsResponse>(await fetch(`/api/practice/trends${qs}`));
 }
 
-export function getEditionReferenceAudioUrl(editionId: string): string {
-  return `/api/editions/${encodeURIComponent(editionId)}/reference-audio`;
+export function getEditionReferenceAudioUrl(
+  editionId: string,
+  opts?: {
+    hands?: import("@musix/music-core").PreviewHandsMode;
+    applyOverlays?: boolean;
+    revision?: string | number;
+  }
+): string {
+  const qs = new URLSearchParams();
+  if (opts?.hands && opts.hands !== "both") qs.set("hands", opts.hands);
+  if (opts?.applyOverlays === false) qs.set("applyOverlays", "false");
+  else qs.set("applyOverlays", "true");
+  if (opts?.revision !== undefined) qs.set("v", String(opts.revision));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return `/api/editions/${encodeURIComponent(editionId)}/reference-audio${suffix}`;
+}
+
+export async function fetchEditionPreviewPlan(
+  editionId: string,
+  opts?: {
+    hands?: import("@musix/music-core").PreviewHandsMode;
+    applyOverlays?: boolean;
+  }
+): Promise<import("@musix/music-core").PreviewPlan> {
+  const qs = new URLSearchParams();
+  if (opts?.hands) qs.set("hands", opts.hands);
+  qs.set("applyOverlays", opts?.applyOverlays === false ? "false" : "true");
+  return parseJsonOrThrow(
+    await fetch(`/api/editions/${encodeURIComponent(editionId)}/preview-plan?${qs.toString()}`)
+  );
+}
+
+export interface AutoAnnotateResponse {
+  edition: WorkWithEditions["editions"][number];
+  pedalingStyle: string;
+  rationale: string[];
+  beforeQuality: import("@musix/music-core").SheetQualityReport;
+  projectedAfterQuality: import("@musix/music-core").SheetQualityReport;
+  summary: {
+    aiPedals: number;
+    referenceDynamics: number;
+    referenceTempo: number;
+    fingerings: number;
+  };
+}
+
+export async function autoAnnotateSheetEdition(
+  editionId: string,
+  genreProfile?: string
+): Promise<AutoAnnotateResponse> {
+  return parseJsonOrThrow<AutoAnnotateResponse>(
+    await fetch(`/api/sheets/${encodeURIComponent(editionId)}/auto-annotate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(genreProfile ? { genreProfile } : {}),
+    })
+  );
 }
 
 export function getEditionMusicXmlDownloadUrl(editionId: string): string {

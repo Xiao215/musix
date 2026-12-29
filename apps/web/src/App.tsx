@@ -21,6 +21,7 @@ import {
   DEFAULT_APP_SETTINGS,
   GENRE_PROFILES,
   getProviderPreset,
+  hashOverlayState,
   inputSourceLabel,
   requestByokCoachingWithStatus,
   scoreTierLabel,
@@ -29,15 +30,19 @@ import {
   type EditionSummary,
   type GenreProfile,
   type PracticeSessionSummary,
+  type PreviewHandsMode,
+  type PreviewPlan,
   type SettingsTabId,
   type WorkWithEditions,
 } from "@musix/music-core";
 import {
   analyzeLiveMidi,
   analyzePracticeAudio,
+  autoAnnotateSheetEdition,
   deletePracticeSession,
   deleteWork,
   fetchEditionMusicXml,
+  fetchEditionPreviewPlan,
   fetchPracticeSessions,
   fetchPracticeTrends,
   fetchSettings,
@@ -189,7 +194,20 @@ export function App() {
   const [trendsEditionFilter, setTrendsEditionFilter] = useState<string>("");
 
   const activeEditionIdForFetch = activeEdition?.id ?? "";
+  const activeOverlayHash = useMemo(
+    () => hashOverlayState(activeEdition?.overlays ?? []),
+    [activeEdition?.overlays]
+  );
+
+  const [previewPlan, setPreviewPlan] = useState<PreviewPlan | null>(null);
+  const [previewHands, setPreviewHands] = useState<PreviewHandsMode>("both");
+  const [previewApplyOverlays, setPreviewApplyOverlays] = useState(true);
+  const [previewRevision, setPreviewRevision] = useState(0);
+  const [autoAnnotating, setAutoAnnotating] = useState(false);
+  const [studioNotice, setStudioNotice] = useState<string | null>(null);
+
   useEffect(() => {
+    setStudioNotice(null);
     if (!activeEditionIdForFetch) return;
     let cancelled = false;
     setLoadingXml(true);
@@ -208,7 +226,78 @@ export function App() {
     };
   }, [activeEditionIdForFetch]);
 
+  useEffect(() => {
+    if (!activeEditionIdForFetch) {
+      setPreviewPlan(null);
+      return;
+    }
+    let cancelled = false;
+    fetchEditionPreviewPlan(activeEditionIdForFetch, {
+      hands: previewHands,
+      applyOverlays: previewApplyOverlays,
+    })
+      .then((plan) => {
+        if (!cancelled) setPreviewPlan(plan);
+      })
+      .catch(() => {
+        if (!cancelled) setPreviewPlan(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeEditionIdForFetch, previewHands, previewApplyOverlays, activeOverlayHash, previewRevision]);
+
   const pendingSeekRef = useRef<{ timeSec: number; autoPlay: boolean } | null>(null);
+
+  const isTakeAudioActive = audioSourceMode === "take" && Boolean(activeSession?.audioUrl);
+  const playingMeasure = useMemo<number | null>(() => {
+    if (!isPlaying && playTime <= 0.01) return null;
+    if (isTakeAudioActive && activeSession?.report?.measureBreakdown?.length) {
+      const hit = activeSession.report.measureBreakdown.find(
+        (m) => playTime >= m.startSec - 0.05 && playTime < m.endSec
+      );
+      return hit?.measure ?? null;
+    }
+    if (previewPlan?.measureTimings?.length) {
+      const hit = previewPlan.measureTimings.find(
+        (m) => playTime >= m.startSec - 0.05 && playTime < m.endSec
+      );
+      return hit?.measure ?? null;
+    }
+    return null;
+  }, [isPlaying, playTime, isTakeAudioActive, activeSession?.report?.measureBreakdown, previewPlan?.measureTimings]);
+
+  const livePreviewBar = useMemo(() => {
+    if (!previewPlan?.measureTimings?.length || playingMeasure === null) return null;
+    return previewPlan.measureTimings.find((m) => m.measure === playingMeasure) ?? null;
+  }, [previewPlan?.measureTimings, playingMeasure]);
+
+  // Unified bar timings for Section Drill Loop (works in BOTH A · My Take AND B · Preview!)
+  const drillBarTimings = useMemo(() => {
+    if (isTakeAudioActive && activeSession?.report?.measureBreakdown?.length) {
+      return activeSession.report.measureBreakdown;
+    }
+    if (previewPlan?.measureTimings?.length) {
+      return previewPlan.measureTimings.map((mt) => ({
+        measure: mt.measure,
+        startSec: mt.startSec,
+        endSec: mt.endSec,
+        pitchAccuracy: 100,
+        rhythmAccuracy: 100,
+        dynamicsScore: 100,
+        pedalScore: 100,
+        articulationScore: 100,
+        overallScore: 100,
+        measuredBpm: mt.bpm,
+        relativeVelocity: 0.5,
+        expectedDynamic: mt.expectedDynamic ?? undefined,
+        pedalCoverage: mt.pedalActive ? 1 : 0,
+        pedalBlurDetected: false,
+        issueCount: 0,
+      }));
+    }
+    return [];
+  }, [isTakeAudioActive, activeSession?.report?.measureBreakdown, previewPlan?.measureTimings]);
 
   useEffect(() => {
     if (view !== "studio") {
@@ -221,7 +310,82 @@ export function App() {
     if (audioRef.current) {
       audioRef.current.playbackRate = playbackRate;
     }
-  }, [playbackRate, audioSourceMode, activeEditionIdForFetch, activeSession?.audioUrl]);
+  }, [playbackRate, audioSourceMode, activeEditionIdForFetch, activeSession?.audioUrl, previewHands, previewApplyOverlays]);
+
+  // Reset playing state cleanly whenever preview audio URL parameters change mid-playback
+  useEffect(() => {
+    if (!isTakeAudioActive) {
+      setIsPlaying(false);
+      setPlayTime(0);
+    }
+  }, [activeOverlayHash, previewRevision, isTakeAudioActive]);
+
+  const seekAudioSafely = (targetSec: number, autoPlay: boolean) => {
+    const el = audioRef.current;
+    if (!el) return;
+    const clamped = Math.max(0, targetSec);
+    if (el.readyState < 1) {
+      pendingSeekRef.current = { timeSec: clamped, autoPlay };
+      el.load();
+      return;
+    }
+    const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : clamped;
+    el.currentTime = Math.min(clamped, maxDur);
+    setPlayTime(el.currentTime);
+    if (autoPlay) {
+      el.playbackRate = playbackRate;
+      void el.play().then(() => setIsPlaying(true)).catch(() => {});
+    }
+  };
+
+  const handleSeekPreviewMeasure = (measure: number, startSec: number) => {
+    setSelectedMeasure(measure);
+    if (!audioRef.current) return;
+    const targetSec = Math.max(0, startSec);
+    if (audioSourceMode === "take" && activeSession?.audioUrl) {
+      pendingSeekRef.current = { timeSec: targetSec, autoPlay: true };
+      setAudioSourceMode("reference");
+      return;
+    }
+    seekAudioSafely(targetSec, true);
+  };
+
+  const handleAcceptAllOverlayItems = async (overlayId: string) => {
+    const targetOv = activeEdition?.overlays.find((o) => o.id === overlayId);
+    if (!targetOv) return;
+    const pending = targetOv.items.filter((it) => (it.status ?? "proposed") === "proposed");
+    if (pending.length === 0) return;
+    try {
+      let latest = targetOv;
+      for (const item of pending) {
+        latest = await patchOverlay(overlayId, { itemId: item.id, status: "accepted" });
+      }
+      updateOverlayInState(latest);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : "Unable to accept overlay items.");
+    }
+  };
+
+  const handleAutoAnnotateInStudio = async () => {
+    if (!activeEdition) return;
+    setAutoAnnotating(true);
+    setBannerError(null);
+    setStudioNotice(null);
+    try {
+      const res = await autoAnnotateSheetEdition(activeEdition.id, genreOverride);
+      const refreshed = await fetchWorks();
+      setWorks(refreshed);
+      setPreviewApplyOverlays(true);
+      setPreviewRevision((v) => v + 1);
+      setStudioNotice(
+        `${res.pedalingStyle}: proposed ${res.summary.aiPedals} pedal mark(s), ${res.summary.referenceDynamics} dynamic(s), and ${res.summary.referenceTempo} rubato cue(s) (projected sheet quality ${Math.round(res.beforeQuality.overallScore)} → ${Math.round(res.projectedAfterQuality.overallScore)}/100). Toggle "AI Pedal/Dyn ON" vs "Raw Score" in the transport bar below to audition.`
+      );
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : "Auto-annotation failed.");
+    } finally {
+      setAutoAnnotating(false);
+    }
+  };
 
   const syncLoopFromSession = (session: PracticeSessionSummary | null) => {
     setLoopEnabled(false);
@@ -485,9 +649,7 @@ export function App() {
         setAudioSourceMode("take");
         return;
       }
-      audioRef.current.currentTime = targetSec;
-      setPlayTime(targetSec);
-      void audioRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
+      seekAudioSafely(targetSec, true);
     }
   };
 
@@ -905,11 +1067,19 @@ export function App() {
                       }}
                     />
 
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <div
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 4,
+                        maxWidth: "100%",
+                      }}
+                    >
                       <select
                         aria-label="Demo take scenario"
                         className="select"
-                        style={{ width: "auto", padding: "6px 9px", fontSize: 12.5 }}
+                        style={{ width: "auto", maxWidth: "100%", padding: "6px 9px", fontSize: 12.5 }}
                         value={demoScenario}
                         onChange={(e) =>
                           setDemoScenario(
@@ -948,24 +1118,43 @@ export function App() {
                   </span>
                 </div>
 
-                {/* Engraved Vector Sheet Music + Overlays + Measure Heatmap */}
+                {studioNotice && (
+                  <div className="alert-banner info">
+                    <span>{studioNotice}</span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setStudioNotice(null)}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
+
+                {/* Engraved Vector Sheet Music + Overlays + Live Playhead + Measure Heatmap */}
                 <ScoreViewer
                   edition={activeEdition}
                   musicXml={musicXml}
                   loadingXml={loadingXml}
                   defaultZoom={settings.sheet.defaultZoom}
                   measureBreakdown={currentReport?.measureBreakdown ?? []}
+                  previewTimings={previewPlan?.measureTimings ?? []}
+                  playingMeasure={playingMeasure}
                   selectedMeasure={selectedMeasure}
                   onSelectMeasure={handleJumpToMeasure}
+                  onSeekPreviewMeasure={handleSeekPreviewMeasure}
                   showHeatmap={showHeatmap}
                   onToggleHeatmap={() => setShowHeatmap((v) => !v)}
                   onToggleOverlay={handleToggleOverlay}
                   onOverlayItemStatus={handleOverlayItemStatus}
+                  onAcceptAllOverlayItems={(ovId) => void handleAcceptAllOverlayItems(ovId)}
+                  onAutoAnnotate={() => void handleAutoAnnotateInStudio()}
+                  autoAnnotating={autoAnnotating}
                 />
 
-                {/* Section Drill Loop + WebAudio Metronome */}
+                {/* Section Drill Loop + WebAudio Metronome (works for BOTH Take & Sheet Preview!) */}
                 <SectionDrillBar
-                  measureBreakdown={currentReport?.measureBreakdown ?? []}
+                  measureBreakdown={drillBarTimings}
                   weakestSection={currentReport?.weakestSection ?? null}
                   defaultBpm={activeEdition.tempoBpm}
                   timeSignature={activeEdition.timeSignature}
@@ -977,54 +1166,40 @@ export function App() {
                     setLoopEnabled(enabled);
                     setLoopStartMeasure(startM);
                     setLoopEndMeasure(endM);
-                    if (enabled && currentReport && audioRef.current) {
-                      const startBar = currentReport.measureBreakdown.find((m) => m.measure === startM);
+                    if (enabled && drillBarTimings.length > 0 && audioRef.current) {
+                      const startBar = drillBarTimings.find((m) => m.measure === startM);
                       if (startBar) {
-                        if (audioSourceMode === "reference" && activeSession?.audioUrl) {
-                          pendingSeekRef.current = {
-                            timeSec: startBar.startSec,
-                            autoPlay: Boolean(autoPlay),
-                          };
-                          setAudioSourceMode("take");
-                          return;
-                        }
-                        audioRef.current.currentTime = startBar.startSec;
-                        setPlayTime(startBar.startSec);
-                        if (autoPlay) {
-                          audioRef.current.playbackRate = playbackRate;
-                          void audioRef.current
-                            .play()
-                            .then(() => setIsPlaying(true))
-                            .catch(() => {});
-                        }
+                        seekAudioSafely(startBar.startSec, Boolean(autoPlay));
                       }
                     }
                   }}
                 />
 
-                {/* Audio Playback Transport (A/B: User Take vs Clean Reference Audio) */}
+                {/* Audio Playback Transport (A/B: User Take vs Expressive Sheet Preview) */}
                 {(activeSession?.audioUrl || activeEdition) && (
                   <div className="transport-bar">
                     <audio
                       ref={audioRef}
                       src={
-                        audioSourceMode === "take" && activeSession?.audioUrl
+                        isTakeAudioActive && activeSession?.audioUrl
                           ? activeSession.audioUrl
-                          : getEditionReferenceAudioUrl(activeEdition.id)
+                          : getEditionReferenceAudioUrl(activeEdition.id, {
+                              hands: previewHands,
+                              applyOverlays: previewApplyOverlays,
+                              revision: `${previewRevision}-${activeOverlayHash}`,
+                            })
                       }
+                      onPlay={() => setIsPlaying(true)}
+                      onPause={() => setIsPlaying(false)}
+                      onError={() => setIsPlaying(false)}
                       onTimeUpdate={(e) => {
                         const cur = e.currentTarget.currentTime;
                         setPlayTime(cur);
-                        if (
-                          audioSourceMode === "take" &&
-                          activeSession?.audioUrl &&
-                          loopEnabled &&
-                          currentReport
-                        ) {
-                          const startBar = currentReport.measureBreakdown.find(
+                        if (loopEnabled && drillBarTimings.length > 0) {
+                          const startBar = drillBarTimings.find(
                             (m) => m.measure === loopStartMeasure
                           );
-                          const endBar = currentReport.measureBreakdown.find(
+                          const endBar = drillBarTimings.find(
                             (m) => m.measure === loopEndMeasure
                           );
                           if (startBar && endBar && cur >= endBar.endSec) {
@@ -1048,13 +1223,8 @@ export function App() {
                         }
                       }}
                       onEnded={(e) => {
-                        if (
-                          audioSourceMode === "take" &&
-                          activeSession?.audioUrl &&
-                          loopEnabled &&
-                          currentReport
-                        ) {
-                          const startBar = currentReport.measureBreakdown.find(
+                        if (loopEnabled && drillBarTimings.length > 0) {
+                          const startBar = drillBarTimings.find(
                             (m) => m.measure === loopStartMeasure
                           );
                           if (startBar) {
@@ -1078,18 +1248,16 @@ export function App() {
                       {isPlaying ? <Pause size={14} /> : <Play size={14} />}
                       {isPlaying
                         ? "Pause"
-                        : audioSourceMode === "take" && activeSession?.audioUrl
+                        : isTakeAudioActive
                         ? "Replay Take"
-                        : "Play Reference"}
+                        : "Preview Sheet"}
                     </button>
 
                     <div className="ab-audio-toggle" role="group" aria-label="A/B audio source">
                       <button
                         type="button"
-                        aria-pressed={audioSourceMode === "take" && Boolean(activeSession?.audioUrl)}
-                        className={`ab-audio-btn ${
-                          audioSourceMode === "take" && activeSession?.audioUrl ? "active" : ""
-                        }`}
+                        aria-pressed={isTakeAudioActive}
+                        className={`ab-audio-btn ${isTakeAudioActive ? "active" : ""}`}
                         disabled={!activeSession?.audioUrl}
                         onClick={() => {
                           setAudioSourceMode("take");
@@ -1100,26 +1268,73 @@ export function App() {
                       </button>
                       <button
                         type="button"
-                        aria-pressed={audioSourceMode === "reference" || !activeSession?.audioUrl}
-                        className={`ab-audio-btn ${
-                          audioSourceMode === "reference" || !activeSession?.audioUrl ? "active" : ""
-                        }`}
+                        aria-pressed={!isTakeAudioActive}
+                        className={`ab-audio-btn ${!isTakeAudioActive ? "active" : ""}`}
                         onClick={() => {
                           setAudioSourceMode("reference");
                           resetAudioTransport();
                         }}
                       >
-                        B · Reference
+                        B · Preview
                       </button>
                     </div>
+
+                    {!isTakeAudioActive && (
+                      <>
+                        <div className="ab-audio-toggle" role="group" aria-label="Preview hands">
+                          {(["both", "right", "left"] as const).map((h) => (
+                            <button
+                              key={h}
+                              type="button"
+                              aria-pressed={previewHands === h}
+                              className={`ab-audio-btn ${previewHands === h ? "active" : ""}`}
+                              onClick={() => {
+                                setPreviewHands(h);
+                                resetAudioTransport();
+                              }}
+                            >
+                              {h === "both" ? "Both" : h === "right" ? "RH" : "LH"}
+                            </button>
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          aria-pressed={previewApplyOverlays}
+                          className={`toggle-chip ${previewApplyOverlays ? "active" : ""}`}
+                          onClick={() => {
+                            setPreviewApplyOverlays((v) => !v);
+                            resetAudioTransport();
+                          }}
+                          title="Toggle hearing proposed AI Pedal, Dynamics, and Rubato overlays vs raw sheet only"
+                        >
+                          {previewApplyOverlays
+                            ? `AI Pedal/Dyn ON${
+                                previewPlan && previewPlan.usedOverlayPedals > 0
+                                  ? ` (+${previewPlan.usedOverlayPedals})`
+                                  : ""
+                              }`
+                            : "Raw Score"}
+                        </button>
+                      </>
+                    )}
+
+                    {livePreviewBar && !isTakeAudioActive && (
+                      <span className="live-preview-pill mono">
+                        m.{livePreviewBar.measure} · {livePreviewBar.harmonyLabel || "—"} ·{" "}
+                        {livePreviewBar.expectedDynamic || "mf"}
+                        {livePreviewBar.pedalActive && (
+                          <span className="live-pedal-lamp">Ped.</span>
+                        )}
+                      </span>
+                    )}
 
                     <span className="mono" style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
                       {formatClock(playTime)} /{" "}
                       {formatClock(
                         audioDuration ||
-                          (audioSourceMode === "take" && activeSession
+                          (isTakeAudioActive && activeSession
                             ? activeSession.durationSec
-                            : 0)
+                            : previewPlan?.durationSec || 0)
                       )}
                     </span>
 
@@ -1130,9 +1345,9 @@ export function App() {
                       max={Math.max(
                         0.1,
                         audioDuration ||
-                          (audioSourceMode === "take" && activeSession
+                          (isTakeAudioActive && activeSession
                             ? activeSession.durationSec
-                            : 1)
+                            : previewPlan?.durationSec || 1)
                       )}
                       step={0.05}
                       value={playTime}
@@ -1247,7 +1462,7 @@ export function App() {
             <select
               aria-label="Filter progress by piece"
               className="select"
-              style={{ width: "auto", minWidth: 220 }}
+              style={{ width: "auto", minWidth: 200, maxWidth: "100%" }}
               value={trendsEditionFilter}
               onChange={async (e) => {
                 const edId = e.target.value;

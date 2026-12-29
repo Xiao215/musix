@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   Layers,
+  Loader2,
+  Sparkles,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -11,6 +13,7 @@ import {
   scoreTone,
   type EditionSummary,
   type MeasureBreakdown,
+  type PreviewMeasureTiming,
 } from "@musix/music-core";
 
 interface ScoreViewerProps {
@@ -19,8 +22,11 @@ interface ScoreViewerProps {
   loadingXml: boolean;
   defaultZoom?: number;
   measureBreakdown: MeasureBreakdown[];
+  previewTimings?: PreviewMeasureTiming[];
+  playingMeasure?: number | null;
   selectedMeasure: number | null;
   onSelectMeasure: (measure: number, startSec?: number) => void;
+  onSeekPreviewMeasure?: (measure: number, startSec: number) => void;
   showHeatmap: boolean;
   onToggleHeatmap: () => void;
   onToggleOverlay?: (overlayId: string, visible: boolean) => void;
@@ -29,6 +35,9 @@ interface ScoreViewerProps {
     itemId: string,
     status: "accepted" | "rejected"
   ) => void;
+  onAcceptAllOverlayItems?: (overlayId: string) => void;
+  onAutoAnnotate?: () => void;
+  autoAnnotating?: boolean;
 }
 
 export function ScoreViewer({
@@ -37,12 +46,18 @@ export function ScoreViewer({
   loadingXml,
   defaultZoom = 0.9,
   measureBreakdown,
+  previewTimings = [],
+  playingMeasure = null,
   selectedMeasure,
   onSelectMeasure,
+  onSeekPreviewMeasure,
   showHeatmap,
   onToggleHeatmap,
   onToggleOverlay,
   onOverlayItemStatus,
+  onAcceptAllOverlayItems,
+  onAutoAnnotate,
+  autoAnnotating = false,
 }: ScoreViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const osmdRef = useRef<OSMDType | null>(null);
@@ -158,6 +173,32 @@ export function ScoreViewer({
             Score QA {Math.round(edition.qaScore)}
           </button>
 
+          {onAutoAnnotate && (() => {
+            const hasAiPedalOverlay = edition.overlays.some(
+              (ov) => ov.layerType === "ai_pedal" && ov.items.length > 0
+            );
+            const needsExpressivePass =
+              !hasAiPedalOverlay && (!edition.hasPedalMarkings || !edition.hasDynamics);
+            return (
+              <button
+                type="button"
+                className={`toggle-chip ${needsExpressivePass ? "accent-chip" : ""}`}
+                disabled={autoAnnotating}
+                onClick={onAutoAnnotate}
+                title="Analyze harmony and texture to propose syncopated pedal, dynamics, rubato, and fingering overlays"
+              >
+                {autoAnnotating ? (
+                  <Loader2 size={13} className="spin" />
+                ) : (
+                  <Sparkles size={13} />
+                )}
+                {!edition.hasPedalMarkings && !hasAiPedalOverlay
+                  ? "Add Pedal & Phrasing"
+                  : "Auto-Annotate"}
+              </button>
+            );
+          })()}
+
           {edition.overlays.map((ov) => (
             <button
               key={ov.id}
@@ -247,7 +288,10 @@ export function ScoreViewer({
             .filter((ov) => ov.visible && ov.items.length > 0)
             .map((ov) => {
               const isExpanded = expandedOverlays[ov.id] ?? false;
-              const visibleItems = isExpanded ? ov.items : ov.items.slice(0, 16);
+              const acceptedCount = ov.items.filter((it) => it.status === "accepted").length;
+              const proposedCount = ov.items.filter(
+                (it) => (it.status ?? "proposed") === "proposed"
+              ).length;
               return (
                 <div key={ov.id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                   <div
@@ -255,13 +299,24 @@ export function ScoreViewer({
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "space-between",
+                      flexWrap: "wrap",
                       gap: 8,
                     }}
                   >
                     <span className="section-label">
-                      {ov.name} ({ov.items.length}) · {ov.source}
+                      {ov.name} ({ov.items.length}) · {acceptedCount} accepted
+                      {proposedCount > 0 ? ` · ${proposedCount} proposed` : ""}
                     </span>
-                    {ov.items.length > 16 && (
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      {proposedCount > 0 && onAcceptAllOverlayItems && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => onAcceptAllOverlayItems(ov.id)}
+                        >
+                          Accept All ({proposedCount})
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"
@@ -269,78 +324,148 @@ export function ScoreViewer({
                           setExpandedOverlays((prev) => ({ ...prev, [ov.id]: !isExpanded }))
                         }
                       >
-                        {isExpanded ? "Show fewer" : `Show all (+${ov.items.length - 16})`}
+                        {isExpanded ? "Hide items" : `Review items (${ov.items.length})`}
                       </button>
-                    )}
+                    </div>
                   </div>
-                  <div className="overlay-pill-row">
-                    {visibleItems.map((item) => {
-                      const bar = measureBreakdown.find((mb) => mb.measure === item.measure);
-                      return (
-                        <div
-                          key={item.id}
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 6,
-                            padding: "4px 8px",
-                            borderRadius: 6,
-                            border: "1px solid var(--border-hairline)",
-                            background:
-                              item.status === "accepted"
-                                ? "var(--tone-good-bg)"
-                                : item.status === "rejected"
-                                ? "var(--bg-subtle)"
-                                : "var(--bg-surface)",
-                            opacity: item.status === "rejected" ? 0.55 : 1,
-                            fontSize: 12,
-                          }}
-                        >
-                          <button
-                            type="button"
+                  {isExpanded && (
+                    <div className="overlay-pill-row">
+                      {ov.items.map((item) => {
+                        const bar = measureBreakdown.find((mb) => mb.measure === item.measure);
+                        const previewBar = previewTimings.find((pt) => pt.measure === item.measure);
+                        return (
+                          <div
+                            key={item.id}
                             style={{
-                              border: "none",
-                              background: "transparent",
-                              padding: 0,
                               display: "inline-flex",
                               alignItems: "center",
-                              gap: 5,
+                              flexWrap: "wrap",
+                              maxWidth: "100%",
+                              gap: 6,
+                              padding: "4px 8px",
+                              borderRadius: 6,
+                              border: "1px solid var(--border-hairline)",
+                              background:
+                                item.status === "accepted"
+                                  ? "var(--tone-good-bg)"
+                                  : item.status === "rejected"
+                                  ? "var(--bg-subtle)"
+                                  : "var(--bg-surface)",
+                              opacity: item.status === "rejected" ? 0.55 : 1,
+                              fontSize: 12,
                             }}
-                            onClick={() => onSelectMeasure(item.measure, bar?.startSec)}
-                            title={item.detail || item.label}
                           >
-                            <span className="mono" style={{ fontWeight: 600 }}>
-                              m.{item.measure}
-                            </span>
-                            <span>{item.label}</span>
-                          </button>
-                          {item.status === "proposed" && onOverlayItemStatus && (
-                            <>
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                style={{ padding: "2px 6px", fontSize: 11 }}
-                                onClick={() => onOverlayItemStatus(ov.id, item.id, "accepted")}
-                              >
-                                Accept
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-ghost btn-sm"
-                                style={{ padding: "2px 6px", fontSize: 11 }}
-                                onClick={() => onOverlayItemStatus(ov.id, item.id, "rejected")}
-                              >
-                                Ignore
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
+                            <button
+                              type="button"
+                              style={{
+                                border: "none",
+                                background: "transparent",
+                                padding: 0,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 5,
+                                maxWidth: "100%",
+                                textAlign: "left",
+                              }}
+                              onClick={() => {
+                                if (bar) {
+                                  onSelectMeasure(item.measure, bar.startSec);
+                                } else if (previewBar && onSeekPreviewMeasure) {
+                                  onSeekPreviewMeasure(item.measure, previewBar.startSec);
+                                } else {
+                                  onSelectMeasure(item.measure);
+                                }
+                              }}
+                              title={item.detail || item.label}
+                            >
+                              <span className="mono" style={{ fontWeight: 600 }}>
+                                m.{item.measure}
+                              </span>
+                              <span>{item.label}</span>
+                            </button>
+                            {item.status === "proposed" && onOverlayItemStatus && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  style={{ padding: "2px 6px", fontSize: 11 }}
+                                  onClick={() => onOverlayItemStatus(ov.id, item.id, "accepted")}
+                                >
+                                  Accept
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  style={{ padding: "2px 6px", fontSize: 11 }}
+                                  onClick={() => onOverlayItemStatus(ov.id, item.id, "rejected")}
+                                >
+                                  Ignore
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               );
             })}
+        </div>
+      )}
+
+      {/* Live Score Harmony & Playhead Strip (always available for Preview Play & measure jumping) */}
+      {previewTimings.length > 0 && (
+        <div className="preview-timeline-strip">
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <span className="section-label">
+              Score Map · Harmony &amp; Pedal Playhead (click bar to preview)
+            </span>
+            {playingMeasure !== null && (
+              <span className="badge mono" style={{ background: "var(--accent-brass-soft)", color: "var(--accent-brass)" }}>
+                Playing m.{playingMeasure}
+              </span>
+            )}
+          </div>
+          <div className="preview-bar-grid">
+            {previewTimings.map((mt) => {
+              const isPlayingHere = playingMeasure === mt.measure;
+              const isSelected = selectedMeasure === mt.measure;
+              return (
+                <button
+                  key={mt.measure}
+                  type="button"
+                  className={`preview-bar-cell ${isPlayingHere ? "playing" : ""} ${
+                    isSelected ? "selected" : ""
+                  }`}
+                  onClick={() => {
+                    if (onSeekPreviewMeasure) {
+                      onSeekPreviewMeasure(mt.measure, mt.startSec);
+                    } else {
+                      onSelectMeasure(mt.measure, mt.startSec);
+                    }
+                  }}
+                  title={`m.${mt.measure} · ${mt.harmonyLabel || "—"} · ${
+                    mt.expectedDynamic || "mf"
+                  }${mt.pedalActive ? " · Ped. active" : " · Dry"}`}
+                >
+                  <span className="preview-bar-top">
+                    <span className="mono">m.{mt.measure}</span>
+                    {mt.pedalActive && <span className="pedal-pill-mini">Ped.</span>}
+                  </span>
+                  <span className="preview-bar-chord">{mt.harmonyLabel || "—"}</span>
+                  <span className="preview-bar-dyn mono">{mt.expectedDynamic || "mf"}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -354,7 +479,7 @@ export function ScoreViewer({
               gap: 8,
             }}
           >
-            <span className="section-label">Bar-by-Bar Performance Map (click to seek)</span>
+            <span className="section-label">Bar-by-Bar Performance Map (click to seek take)</span>
             {selectedMeasure !== null && (
               <button
                 type="button"
@@ -369,11 +494,14 @@ export function ScoreViewer({
             {measureBreakdown.map((m) => {
               const tone = scoreTone(m.overallScore);
               const isSelected = selectedMeasure === m.measure;
+              const isPlayingHere = playingMeasure === m.measure;
               return (
                 <button
                   key={m.measure}
                   type="button"
-                  className={`measure-cell tone-${tone} ${isSelected ? "selected" : ""}`}
+                  className={`measure-cell tone-${tone} ${isSelected ? "selected" : ""} ${
+                    isPlayingHere ? "playing" : ""
+                  }`}
                   onClick={() => onSelectMeasure(m.measure, m.startSec)}
                   title={`Measure ${m.measure}: ${m.overallScore}/100 · ${m.measuredBpm} BPM${
                     m.pedalBlurDetected ? " · Pedal blur detected" : ""

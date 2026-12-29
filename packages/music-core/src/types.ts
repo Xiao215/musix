@@ -281,3 +281,30 @@ export interface OpenCatalogItem {
   editionLabel: string;
 }
 
+export type PreviewHandsMode = "both" | "right" | "left";
+
+export interface PreviewMeasureTiming {
+  measure: number;
+  startSec: number;
+  endSec: number;
+  expectedDynamic: string | null;
+  pedalActive: boolean;
+  harmonyLabel: string;
+  bpm: number;
+}
+
+export interface PreviewPlan {
+  editionId: string;
+  hands: PreviewHandsMode;
+  applyOverlays: boolean;
+  durationSec: number;
+  keySignature: string;
+  timeSignature: string;
+  tempoBpm: number;
+  usedOverlayPedals: number;
+  usedOverlayDynamics: number;
+  usedOverlayTempos: number;
+  measureTimings: PreviewMeasureTiming[];
+}
+
+

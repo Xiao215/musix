@@ -455,14 +455,20 @@ def grade_performance(
             elif spanning:
                 blur_events += 1
                 blur_measures.add(m_num)
+                prev_m = measure_by_num.get(m_num - 1)
+                harm_phrase = (
+                    f" ({prev_m.harmony_label} -> {m_info.harmony_label})"
+                    if prev_m and prev_m.harmony_label and m_info.harmony_label and prev_m.harmony_label != m_info.harmony_label
+                    else (f" ({m_info.harmony_label})" if m_info.harmony_label else "")
+                )
                 add_issue(
                     measure=m_num,
                     time_sec=t_start,
                     category="pedal",
                     severity="warning",
-                    title=f"Harmonic pedal blur at m.{m_num}",
+                    title=f"Harmonic pedal blur at m.{m_num}{harm_phrase}",
                     detail=(
-                        f"Sustain pedal remained held across the harmony change entering m.{m_num}; "
+                        f"Sustain pedal remained held across the harmony change{harm_phrase} entering m.{m_num}; "
                         "lift right as beat 1 lands (syncopated pedal)."
                     ),
                     expected="Clean lift on harmony change",
