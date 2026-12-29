@@ -1,0 +1,508 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import zipfile
+from collections import defaultdict
+from pathlib import Path
+
+from music21 import articulations as m21_art
+from music21 import chord, converter, dynamics, key, meter, spanner, stream, tempo
+
+from .models import (
+    ParsedScore,
+    ScoreDynamic,
+    ScoreMeasure,
+    ScoreNote,
+    ScorePedalMark,
+    StaticQaIssue,
+)
+
+DYNAMIC_TARGET_NORM: dict[str, float] = {
+    "ppp": 0.12,
+    "pp": 0.22,
+    "p": 0.34,
+    "mp": 0.48,
+    "mf": 0.60,
+    "f": 0.76,
+    "ff": 0.88,
+    "fff": 0.96,
+    "sfz": 0.92,
+    "fp": 0.80,
+}
+
+
+MAX_DECOMPRESSED_MXL_BYTES = 50 * 1024 * 1024
+
+
+def _extract_musicxml_bytes(raw_bytes: bytes, filename: str) -> bytes:
+    """Handle both uncompressed .xml/.musicxml and compressed .mxl zip containers safely."""
+    lower = filename.lower()
+    if lower.endswith(".mxl") or raw_bytes[:2] == b"PK":
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            xml_candidates = [
+                n for n in zf.namelist()
+                if n.lower().endswith((".xml", ".musicxml"))
+                and not n.upper().startswith("META-INF")
+                and ".." not in n
+            ]
+            if xml_candidates:
+                info = zf.getinfo(xml_candidates[0])
+                if info.file_size > MAX_DECOMPRESSED_MXL_BYTES:
+                    raise ValueError("Compressed MusicXML exceeds 50MB safety limit.")
+                data = zf.read(xml_candidates[0])
+                if len(data) > MAX_DECOMPRESSED_MXL_BYTES:
+                    raise ValueError("Decompressed MusicXML exceeds 50MB safety limit.")
+                return data
+    return raw_bytes
+
+
+def _extract_raw_xml_pedal_measures(xml_bytes: bytes) -> list[tuple[int, int]]:
+    """Parse standard MusicXML <pedal type='start|stop|change'/> elements directly from XML."""
+    import xml.etree.ElementTree as ET
+
+    ranges: list[tuple[int, int]] = []
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return ranges
+
+    for part in root.findall(".//part"):
+        active_start: int | None = None
+        for m_el in part.findall("measure"):
+            try:
+                m_num = max(1, int(m_el.attrib.get("number", "1")))
+            except ValueError:
+                m_num = 1
+            for ped in m_el.findall(".//direction-type/pedal"):
+                p_type = (ped.attrib.get("type") or "").lower()
+                if p_type == "start":
+                    active_start = m_num
+                elif p_type == "change":
+                    if active_start is not None:
+                        ranges.append((active_start, m_num))
+                    active_start = m_num
+                elif p_type == "stop" and active_start is not None:
+                    ranges.append((active_start, max(active_start, m_num)))
+                    active_start = None
+        if active_start is not None:
+            ranges.append((active_start, active_start))
+    return ranges
+
+
+def _compute_pitch_contour_hash(notes: list[ScoreNote]) -> str:
+    melody = [n for n in notes if n.is_melody] or notes
+    if len(melody) < 2:
+        return hashlib.sha256(b"empty-contour").hexdigest()[:16]
+    intervals = []
+    for a, b in zip(melody[:64], melody[1:65], strict=False):
+        diff = b.midi - a.midi
+        if diff > 2:
+            intervals.append("U")
+        elif diff > 0:
+            intervals.append("u")
+        elif diff < -2:
+            intervals.append("D")
+        elif diff < 0:
+            intervals.append("d")
+        else:
+            intervals.append("s")
+    return hashlib.sha256("".join(intervals).encode("utf-8")).hexdigest()[:16]
+
+
+def parse_score_bytes(raw_bytes: bytes, filename: str = "score.musicxml") -> ParsedScore:
+    lower = filename.lower()
+    raw_pedal_ranges: list[tuple[int, int]] = []
+    if lower.endswith((".mid", ".midi")):
+        s = converter.parseData(raw_bytes, format="midi")
+    else:
+        xml_bytes = _extract_musicxml_bytes(raw_bytes, filename)
+        raw_pedal_ranges = _extract_raw_xml_pedal_measures(xml_bytes)
+        s = converter.parseData(xml_bytes.decode("utf-8", errors="replace"), format="musicxml")
+    return parse_music21_score(
+        s, fallback_title=Path(filename).stem, raw_pedal_ranges=raw_pedal_ranges
+    )
+
+
+def parse_music21_score(
+    s: stream.Stream,
+    fallback_title: str = "Untitled Piece",
+    raw_pedal_ranges: list[tuple[int, int]] | None = None,
+) -> ParsedScore:
+    meta_title = None
+    if s.metadata:
+        meta_title = s.metadata.title or s.metadata.movementName
+    title = meta_title or fallback_title or "Untitled Piece"
+    composer = (
+        (s.metadata.composer if s.metadata and s.metadata.composer else None)
+        or "Unknown Composer"
+    )
+
+    parts = list(s.parts) if hasattr(s, "parts") and len(s.parts) > 0 else [s]
+
+    # Tempo extraction
+    tempo_bpm = 96.0
+    for mm in s.recurse().getElementsByClass(tempo.MetronomeMark):
+        if mm.number:
+            tempo_bpm = float(mm.number)
+            break
+
+    # Key & Time Signature extraction
+    key_sig = "C major"
+    for ks in s.recurse().getElementsByClass(key.KeySignature):
+        try:
+            k_obj = ks.asKey()
+            key_sig = f"{k_obj.tonic.name} {k_obj.mode}"
+            break
+        except Exception:
+            pass
+    else:
+        try:
+            k_est = s.analyze("key")
+            key_sig = f"{k_est.tonic.name} {k_est.mode}"
+        except Exception:
+            pass
+
+    time_sig = "4/4"
+    expected_quarters_default = 4.0
+    for ts in s.recurse().getElementsByClass(meter.TimeSignature):
+        time_sig = ts.ratioString
+        expected_quarters_default = float(ts.barDuration.quarterLength)
+        break
+
+    # Extract dynamics and crescendo/diminuendo hairpins
+    score_dynamics: list[ScoreDynamic] = []
+    for d in s.recurse().getElementsByClass(dynamics.Dynamic):
+        m_num = int(d.measureNumber or 1)
+        off = float(d.getOffsetInHierarchy(s))
+        score_dynamics.append(
+            ScoreDynamic(
+                measure=m_num,
+                beat=float(d.beat or 1.0),
+                offset_quarters=off,
+                marking=str(d.value).strip().lower(),
+            )
+        )
+
+    for wedge in s.recurse().getElementsByClass(dynamics.DynamicWedge):
+        first_el = wedge.getFirst()
+        last_el = wedge.getLast()
+        if first_el is None or last_el is None:
+            continue
+        start_off = float(first_el.getOffsetInHierarchy(s))
+        end_off = float(last_el.getOffsetInHierarchy(s)) + float(last_el.quarterLength or 0.0)
+        start_m = int(first_el.measureNumber or 1)
+        end_m = int(last_el.measureNumber or start_m)
+        label = "cresc." if isinstance(wedge, dynamics.Crescendo) else "dim."
+        score_dynamics.append(
+            ScoreDynamic(
+                measure=start_m,
+                beat=float(first_el.beat or 1.0),
+                offset_quarters=start_off,
+                marking=label,
+                end_measure=end_m,
+                end_offset_quarters=end_off,
+            )
+        )
+
+    score_dynamics.sort(key=lambda x: x.offset_quarters)
+
+    # Extract explicit pedal marks (both standard MusicXML <pedal> and TextExpression Ped./*)
+    pedal_marks: list[ScorePedalMark] = []
+    for sm, em in raw_pedal_ranges or []:
+        pedal_marks.append(
+            ScorePedalMark(
+                measure_start=sm,
+                measure_end=max(sm, em),
+                offset_start_quarters=(sm - 1) * expected_quarters_default,
+                offset_end_quarters=em * expected_quarters_default,
+            )
+        )
+    try:
+        from music21 import expressions as m21_expr
+
+        ped_starts: list[tuple[int, float]] = []
+        for expr in s.recurse().getElementsByClass(m21_expr.TextExpression):
+            txt = (expr.content or "").strip().lower()
+            off = float(expr.getOffsetInHierarchy(s))
+            m_num = int(expr.measureNumber or 1)
+            if "ped" in txt:
+                ped_starts.append((m_num, off))
+            elif "*" in txt and ped_starts:
+                sm, soff = ped_starts.pop(0)
+                pedal_marks.append(
+                    ScorePedalMark(
+                        measure_start=sm,
+                        measure_end=max(sm, m_num),
+                        offset_start_quarters=soff,
+                        offset_end_quarters=max(soff + 1.0, off),
+                    )
+                )
+        for sm, soff in ped_starts:
+            pedal_marks.append(
+                ScorePedalMark(
+                    measure_start=sm,
+                    measure_end=sm,
+                    offset_start_quarters=soff,
+                    offset_end_quarters=soff + expected_quarters_default,
+                )
+            )
+    except Exception:
+        pass
+
+    # Slur membership lookup
+    slurred_ids: set[int] = set()
+    for sl in s.recurse().getElementsByClass(spanner.Slur):
+        for el in sl.getSpannedElements():
+            slurred_ids.add(id(el))
+
+    # Extract notes across parts / PartStaffs
+    raw_notes: list[ScoreNote] = []
+    measure_bounds: dict[int, tuple[float, float, str, float]] = {}
+    measure_actual_dur: dict[int, float] = defaultdict(float)
+
+    for p_idx, part in enumerate(parts):
+        # Detect staff number or BassClef for multi-staff piano MusicXML
+        part_id_str = str(getattr(part, "id", "") or "").lower()
+        is_part_staff_2 = isinstance(part, stream.PartStaff) and (
+            "2" in part_id_str or p_idx >= 1
+        )
+        first_clef = part.recurse().getElementsByClass("BassClef")
+        default_hand: str = "left" if (is_part_staff_2 or p_idx >= 1 or (len(parts) > 1 and len(first_clef) > 0 and p_idx > 0)) else "right"
+        measures_in_part = list(part.getElementsByClass(stream.Measure))
+        if not measures_in_part:
+            measures_in_part = list(part.makeMeasures().getElementsByClass(stream.Measure))
+        for m in measures_in_part:
+            m_num = int(m.number) if m.number is not None else 1
+            if m_num <= 0:
+                m_num = 1
+            m_start = float(m.getOffsetInHierarchy(s))
+            m_ts = m.timeSignature or m.getContextByClass(meter.TimeSignature)
+            exp_q = float(m_ts.barDuration.quarterLength) if m_ts else expected_quarters_default
+            ts_str = m_ts.ratioString if m_ts else time_sig
+            m_len = float(m.highestTime or exp_q)
+            if m_num not in measure_bounds:
+                measure_bounds[m_num] = (m_start, m_start + max(m_len, exp_q), ts_str, exp_q)
+            measure_actual_dur[m_num] = max(measure_actual_dur[m_num], m_len)
+
+            for el in m.recurse().notes:
+                el_off = float(el.getOffsetInHierarchy(s))
+                el_beat = float(el.beat or 1.0)
+                el_dur = max(0.0625, float(el.quarterLength or 0.5))
+                arts: list[str] = []
+                for a in el.articulations:
+                    if isinstance(a, (m21_art.Staccato, m21_art.Staccatissimo)):
+                        arts.append("staccato")
+                    elif isinstance(a, m21_art.Tenuto):
+                        arts.append("tenuto")
+                    elif isinstance(a, (m21_art.Accent, m21_art.StrongAccent)):
+                        arts.append("accent")
+                if id(el) in slurred_ids:
+                    arts.append("legato")
+
+                el_staff = getattr(el, "staff", None)
+                pitches = list(el.pitches) if isinstance(el, chord.Chord) else [el.pitch]
+                for p in pitches:
+                    if el_staff in (1, "1"):
+                        inferred_hand = "right"
+                    elif el_staff in (2, "2"):
+                        inferred_hand = "left"
+                    elif len(parts) > 1:
+                        inferred_hand = default_hand
+                    else:
+                        inferred_hand = "right" if p.midi >= 60 else "left"
+                    raw_notes.append(
+                        ScoreNote(
+                            index=0,
+                            midi=int(p.midi),
+                            measure=m_num,
+                            beat=el_beat,
+                            offset_quarters=el_off,
+                            duration_quarters=el_dur,
+                            hand="right" if inferred_hand == "right" else "left",
+                            articulations=list(arts),
+                        )
+                    )
+
+    raw_notes.sort(key=lambda n: (n.offset_quarters, -n.midi))
+    for i, n in enumerate(raw_notes):
+        n.index = i
+
+    # Melody skyline tagging: highest note at each onset cluster (within 0.05q) is melody
+    onset_buckets: dict[int, list[ScoreNote]] = defaultdict(list)
+    for n in raw_notes:
+        bucket = round(n.offset_quarters * 20)
+        onset_buckets[bucket].append(n)
+    for bucket_notes in onset_buckets.values():
+        top = max(bucket_notes, key=lambda x: x.midi)
+        top.is_melody = True
+
+    # Assign expected dynamic to each note
+    level_dynamics = [d for d in score_dynamics if d.marking in DYNAMIC_TARGET_NORM]
+    for n in raw_notes:
+        active_mark = None
+        for d in level_dynamics:
+            if d.offset_quarters <= n.offset_quarters + 1e-4:
+                active_mark = d.marking
+            else:
+                break
+        n.expected_dynamic = active_mark
+        n.expected_velocity_norm = DYNAMIC_TARGET_NORM.get(active_mark or "mf", 0.58)
+
+    # Build measure summaries with harmonic change detection
+    all_measure_nums = sorted(measure_bounds.keys()) or [1]
+    notes_by_measure: dict[int, list[ScoreNote]] = defaultdict(list)
+    for n in raw_notes:
+        notes_by_measure[n.measure].append(n)
+
+    measures: list[ScoreMeasure] = []
+    prev_pcs: set[int] = set()
+    for m_num in all_measure_nums:
+        start_q, end_q, ts_str, exp_q = measure_bounds[m_num]
+        m_notes = notes_by_measure.get(m_num, [])
+        pcs = sorted({n.midi % 12 for n in m_notes})
+        pc_set = set(pcs)
+        # Detect harmonic change via Jaccard distance of pitch-class sets
+        if not prev_pcs or not pc_set:
+            is_change = False
+        else:
+            union = len(prev_pcs | pc_set)
+            overlap = len(prev_pcs & pc_set) / union if union else 1.0
+            is_change = overlap < 0.55
+        prev_pcs = pc_set
+
+        exp_dyn = next((n.expected_dynamic for n in m_notes if n.expected_dynamic), None)
+        ped_exp = any(pm.measure_start <= m_num <= pm.measure_end for pm in pedal_marks)
+        measures.append(
+            ScoreMeasure(
+                measure=m_num,
+                start_quarters=start_q,
+                end_quarters=end_q,
+                time_signature=ts_str,
+                expected_quarters=exp_q,
+                actual_quarters=measure_actual_dur.get(m_num, exp_q),
+                harmony_pitch_classes=pcs,
+                is_harmony_change=is_change,
+                expected_dynamic=exp_dyn,
+                pedal_expected=ped_exp,
+            )
+        )
+
+    qa_score, qa_issues = run_static_qa(raw_notes, measures, score_dynamics, pedal_marks)
+    contour_hash = _compute_pitch_contour_hash(raw_notes)
+
+    return ParsedScore(
+        title=title,
+        composer=composer,
+        key_signature=key_sig,
+        time_signature=time_sig,
+        tempo_bpm=tempo_bpm,
+        measure_count=len(measures),
+        notes=raw_notes,
+        measures=measures,
+        dynamics=score_dynamics,
+        pedal_marks=pedal_marks,
+        pitch_contour_hash=contour_hash,
+        qa_score=qa_score,
+        qa_issues=qa_issues,
+    )
+
+
+def run_static_qa(
+    notes: list[ScoreNote],
+    measures: list[ScoreMeasure],
+    score_dynamics: list[ScoreDynamic],
+    pedal_marks: list[ScorePedalMark],
+) -> tuple[float, list[StaticQaIssue]]:
+    """Deterministic music-theory & engraving completeness audit."""
+    issues: list[StaticQaIssue] = []
+    penalty = 0.0
+
+    # 1. Measure duration vs time signature check (skip pickup m.1 or final cadence m.last if shorter)
+    for idx, m in enumerate(measures):
+        diff = m.actual_quarters - m.expected_quarters
+        is_edge = idx == 0 or idx == len(measures) - 1
+        if diff > 0.25 or (diff < -0.25 and not is_edge):
+            issues.append(
+                StaticQaIssue(
+                    id=f"qa-dur-{m.measure}",
+                    measure=m.measure,
+                    severity="critical" if abs(diff) >= 1.0 else "warning",
+                    code="MEASURE_DURATION_MISMATCH",
+                    message=(
+                        f"Measure {m.measure} contains {m.actual_quarters:.2f} beats, "
+                        f"but time signature {m.time_signature} expects {m.expected_quarters:.2f}."
+                    ),
+                    suggestion="Check for missing rests or an extra beat in this measure.",
+                )
+            )
+            penalty += 12.0 if abs(diff) >= 1.0 else 6.0
+
+    # 2. Piano range check (MIDI 21 A0 .. 108 C8)
+    for n in notes:
+        if n.midi < 21 or n.midi > 108:
+            issues.append(
+                StaticQaIssue(
+                    id=f"qa-range-{n.index}",
+                    measure=n.measure,
+                    severity="critical",
+                    code="OUT_OF_PIANO_RANGE",
+                    message=f"Note MIDI {n.midi} in measure {n.measure} lies outside 88-key piano range.",
+                    suggestion="Verify clef assignment or octave transposition (8va/8vb).",
+                )
+            )
+            penalty += 10.0
+
+    # 3. Impossible single-hand chord span (> 14 semitones simultaneously)
+    by_hand_onset: dict[tuple[str, int], list[ScoreNote]] = defaultdict(list)
+    for n in notes:
+        by_hand_onset[(n.hand, round(n.offset_quarters * 16))].append(n)
+    flagged_stretch_measures: set[tuple[str, int]] = set()
+    for (hand, _bucket), group in by_hand_onset.items():
+        if len(group) < 2:
+            continue
+        span = max(x.midi for x in group) - min(x.midi for x in group)
+        m_num = group[0].measure
+        if span > 15 and (hand, m_num) not in flagged_stretch_measures:
+            flagged_stretch_measures.add((hand, m_num))
+            issues.append(
+                StaticQaIssue(
+                    id=f"qa-span-{hand}-{m_num}",
+                    measure=m_num,
+                    severity="warning",
+                    code="IMPOSSIBLE_HAND_STRETCH",
+                    message=f"{hand.title()} hand simultaneous span of {span} semitones in measure {m_num}.",
+                    suggestion="Likely an OMR octave misread or a chord that should be split across staves/rolled.",
+                )
+            )
+            penalty += 5.0
+
+    # 4. Expressive annotation completeness
+    if len(measures) >= 4 and len(score_dynamics) == 0:
+        issues.append(
+            StaticQaIssue(
+                id="qa-no-dynamics",
+                measure=1,
+                severity="info",
+                code="MISSING_DYNAMICS",
+                message="This score has no dynamic markings (p, mf, f, cresc.).",
+                suggestion="Use Audio-Assisted Refinement or the Sheet Studio to add reference dynamics.",
+            )
+        )
+        penalty += 6.0
+
+    if len(measures) >= 4 and len(pedal_marks) == 0:
+        issues.append(
+            StaticQaIssue(
+                id="qa-no-pedal",
+                measure=1,
+                severity="info",
+                code="MISSING_PEDAL_MARKINGS",
+                message="No sustain pedal markings (Ped. / *) were found in this edition.",
+                suggestion="Generate an AI Suggested Pedaling overlay from a reference recording.",
+            )
+        )
+        penalty += 4.0
+
+    qa_score = round(max(0.0, min(100.0, 100.0 - penalty)), 1)
+    return qa_score, issues

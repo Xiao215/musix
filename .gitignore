@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Builds
+dist/
+build/
+.expo/
+.next/
+*.tsbuildinfo
+
+# Local Data & Secrets
+.env
+.env.local
+.musix-data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Test artifacts
+playwright-report/
+test-results/
+
+# OS
+.DS_Store
+Thumbs.db

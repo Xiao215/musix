@@ -1,0 +1,280 @@
+import type { AnalysisReport, CoachFeedback, IssueCategory } from "./types.js";
+import { getProviderPreset, type AppSettings } from "./settings.js";
+
+export interface ModelProbeResult {
+  reachable: boolean;
+  models: string[];
+  error?: string;
+}
+
+export function filterChatModels(ids: string[]): string[] {
+  const excluded = /(embed|whisper|tts|dall-e|moderation|imagen|veo|realtime-audio-only)/i;
+  return Array.from(new Set(ids.map((s) => s.trim()).filter(Boolean)))
+    .filter((id) => !excluded.test(id))
+    .sort((a, b) => a.localeCompare(b));
+}
+
+export async function probeAvailableModels(
+  settings: AppSettings,
+  proxyEndpoint = "/api/ai/proxy",
+  fetchImpl: typeof fetch = fetch
+): Promise<ModelProbeResult> {
+  const baseUrl = settings.ai.baseUrl.replace(/\/+$/, "");
+  if (!baseUrl) {
+    return { reachable: false, models: [], error: "Base URL is empty" };
+  }
+  const preset = getProviderPreset(settings.ai.providerPreset);
+  const url = `${baseUrl}/models`;
+  try {
+    const res = await fetchImpl(proxyEndpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url,
+        method: "GET",
+        protocol: preset.protocol,
+        apiKey: settings.ai.apiKey,
+        probe: true,
+      }),
+    });
+    if (!res.ok) {
+      return { reachable: false, models: [], error: `HTTP ${res.status}` };
+    }
+    const json = (await res.json()) as {
+      reachable?: boolean;
+      data?: Array<{ id?: string }>;
+      models?: Array<{ id?: string; name?: string }>;
+      error?: string;
+    };
+    if (json.reachable === false) {
+      return { reachable: false, models: [], error: json.error };
+    }
+    const rawIds: string[] = [];
+    if (Array.isArray(json.data)) {
+      for (const item of json.data) {
+        if (item?.id) rawIds.push(item.id);
+      }
+    }
+    if (Array.isArray(json.models)) {
+      for (const item of json.models) {
+        const id = item?.id || item?.name;
+        if (id) rawIds.push(id.replace(/^models\//, ""));
+      }
+    }
+    return { reachable: true, models: filterChatModels(rawIds) };
+  } catch (err) {
+    return {
+      reachable: false,
+      models: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export function buildGroundedCoachMessages(
+  report: AnalysisReport,
+  settings: AppSettings
+): Array<{ role: "system" | "user"; content: string }> {
+  const systemPrompt = [
+    "You are an expert piano teacher giving grounded, practical feedback from verified Music Information Retrieval (MIR) analysis.",
+    "STRICT RULES:",
+    "1. NEVER critique microphone quality, audio fidelity, room acoustics, or background noise.",
+    "2. ONLY cite measure numbers, scores, and issue details that appear in the provided MIR JSON.",
+    "3. Keep advice strictly aligned with the piece's genre profile and the user's coaching tone.",
+    "4. Return valid JSON matching: { summary: string, strengths: string[], priorityFixes: [{ measureRange, category, issue, howToPractice }], drills: [{ title, measureRange, targetBpm, focus, steps: string[] }] }.",
+  ].join("\n");
+
+  const compactReport = {
+    workTitle: report.workTitle,
+    genreProfile: report.genreProfile,
+    inputSource: report.inputSource,
+    alignedMeasures: [report.alignedMeasureStart, report.alignedMeasureEnd],
+    scores: report.scores,
+    tempoStats: report.tempoStats,
+    dynamicsStats: report.dynamicsStats,
+    pedalStats: {
+      detectedEvents: report.pedalStats.detectedEvents,
+      blurEvents: report.pedalStats.blurEvents,
+      dryGapEvents: report.pedalStats.dryGapEvents,
+      syncopatedCleanEvents: report.pedalStats.syncopatedCleanEvents,
+    },
+    weakestSection: report.weakestSection,
+    issues: report.issues.slice(0, 18),
+    coachingTone: settings.coach.tone,
+    strictness: settings.coach.strictness,
+    userPracticeNotes: settings.coach.globalPracticeNotes || undefined,
+  };
+
+  return [
+    { role: "system", content: systemPrompt },
+    {
+      role: "user",
+      content: `Analyze this verified MIR practice report and produce concise, actionable piano coaching JSON:\n${JSON.stringify(compactReport)}`,
+    },
+  ];
+}
+
+const VALID_CATEGORIES = new Set<IssueCategory>([
+  "pitch",
+  "rhythm",
+  "dynamics",
+  "pedal",
+  "articulation",
+  "voicing",
+]);
+
+export function parseCoachJsonResponse(
+  rawText: string,
+  fallback: CoachFeedback,
+  modelName: string
+): CoachFeedback {
+  const cleaned = rawText
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start === -1 || end === -1 || end <= start) {
+    return fallback;
+  }
+  try {
+    const parsed = JSON.parse(cleaned.slice(start, end + 1)) as Partial<CoachFeedback>;
+    if (typeof parsed.summary !== "string" || !parsed.summary.trim()) {
+      return fallback;
+    }
+    const priorityFixes = Array.isArray(parsed.priorityFixes)
+      ? parsed.priorityFixes
+          .filter((item) => item && typeof item.issue === "string" && typeof item.howToPractice === "string")
+          .slice(0, 5)
+          .map((item) => ({
+            measureRange: String(item.measureRange || "Full piece"),
+            category: VALID_CATEGORIES.has(item.category) ? item.category : "pitch",
+            issue: item.issue.trim(),
+            howToPractice: item.howToPractice.trim(),
+          }))
+      : fallback.priorityFixes;
+
+    const drills = Array.isArray(parsed.drills)
+      ? parsed.drills
+          .filter((d) => d && typeof d.title === "string" && Array.isArray(d.steps))
+          .slice(0, 4)
+          .map((d) => ({
+            title: d.title.trim(),
+            measureRange: String(d.measureRange || "Full piece"),
+            targetBpm: Number.isFinite(Number(d.targetBpm)) ? Number(d.targetBpm) : 72,
+            focus: VALID_CATEGORIES.has(d.focus) ? d.focus : "rhythm",
+            steps: d.steps.map((s) => String(s).trim()).filter(Boolean).slice(0, 5),
+          }))
+      : fallback.drills;
+
+    return {
+      source: "byok_llm",
+      model: modelName,
+      summary: parsed.summary.trim(),
+      strengths: Array.isArray(parsed.strengths)
+        ? parsed.strengths.map((s) => String(s).trim()).filter(Boolean).slice(0, 4)
+        : fallback.strengths,
+      priorityFixes: priorityFixes.length > 0 ? priorityFixes : fallback.priorityFixes,
+      drills: drills.length > 0 ? drills : fallback.drills,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export interface ByokCoachResult {
+  coach: CoachFeedback;
+  error?: string;
+}
+
+export async function requestByokCoachingWithStatus(
+  report: AnalysisReport,
+  settings: AppSettings,
+  proxyEndpoint = "/api/ai/proxy",
+  fetchImpl: typeof fetch = fetch
+): Promise<ByokCoachResult> {
+  const baseUrl = settings.ai.baseUrl.replace(/\/+$/, "");
+  const model = settings.ai.coachModel.trim();
+  if (!baseUrl || !model) {
+    return {
+      coach: report.coach,
+      error: "Configure an AI Base URL and Coach Model in Studio Settings first.",
+    };
+  }
+  const preset = getProviderPreset(settings.ai.providerPreset);
+  const messages = buildGroundedCoachMessages(report, settings);
+  const isAnthropic = preset.protocol === "anthropic";
+  const url = isAnthropic ? `${baseUrl}/messages` : `${baseUrl}/chat/completions`;
+  const payload = isAnthropic
+    ? {
+        model,
+        max_tokens: 1200,
+        system: messages[0].content,
+        messages: [{ role: "user", content: messages[1].content }],
+      }
+    : {
+        model,
+        temperature: 0.3,
+        messages,
+      };
+
+  try {
+    const res = await fetchImpl(proxyEndpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url,
+        method: "POST",
+        protocol: preset.protocol,
+        apiKey: settings.ai.apiKey,
+        payload,
+      }),
+    });
+    if (!res.ok) {
+      let detail = `AI provider returned HTTP ${res.status}`;
+      try {
+        const errBody = (await res.json()) as {
+          error?: string | { message?: string };
+          detail?: string;
+        };
+        if (typeof errBody.detail === "string") detail = errBody.detail;
+        else if (typeof errBody.error === "string") detail = errBody.error;
+        else if (errBody.error && typeof errBody.error.message === "string")
+          detail = errBody.error.message;
+      } catch {
+        // keep default
+      }
+      return { coach: report.coach, error: detail };
+    }
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+      content?: Array<{ type?: string; text?: string }>;
+    };
+    const rawText = isAnthropic
+      ? (data.content ?? []).map((b) => b.text ?? "").join("\n")
+      : data.choices?.[0]?.message?.content ?? "";
+    const parsed = parseCoachJsonResponse(rawText, report.coach, model);
+    if (parsed.source !== "byok_llm") {
+      return {
+        coach: report.coach,
+        error: "AI model replied in an unexpected format; showing deterministic coaching.",
+      };
+    }
+    return { coach: parsed };
+  } catch (err) {
+    return {
+      coach: report.coach,
+      error: err instanceof Error ? err.message : "Unable to reach AI provider.",
+    };
+  }
+}
+
+export async function requestByokCoaching(
+  report: AnalysisReport,
+  settings: AppSettings,
+  proxyEndpoint = "/api/ai/proxy",
+  fetchImpl: typeof fetch = fetch
+): Promise<CoachFeedback> {
+  const res = await requestByokCoachingWithStatus(report, settings, proxyEndpoint, fetchImpl);
+  return res.coach;
+}
