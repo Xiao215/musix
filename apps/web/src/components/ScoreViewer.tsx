@@ -38,6 +38,7 @@ interface ScoreViewerProps {
   onAcceptAllOverlayItems?: (overlayId: string) => void;
   onAutoAnnotate?: () => void;
   autoAnnotating?: boolean;
+  onAskAiMeasure?: (measure: number) => void;
 }
 
 export function ScoreViewer({
@@ -58,6 +59,7 @@ export function ScoreViewer({
   onAcceptAllOverlayItems,
   onAutoAnnotate,
   autoAnnotating = false,
+  onAskAiMeasure,
 }: ScoreViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const osmdRef = useRef<OSMDType | null>(null);
@@ -428,11 +430,24 @@ export function ScoreViewer({
             <span className="section-label">
               Score Map · Harmony &amp; Pedal Playhead (click bar to preview)
             </span>
-            {playingMeasure !== null && (
-              <span className="badge mono" style={{ background: "var(--accent-brass-soft)", color: "var(--accent-brass)" }}>
-                Playing m.{playingMeasure}
-              </span>
-            )}
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              {selectedMeasure !== null && onAskAiMeasure && (
+                <button
+                  type="button"
+                  className="toggle-chip"
+                  onClick={() => onAskAiMeasure(selectedMeasure)}
+                  title={`Ask Musix AI about measure ${selectedMeasure}`}
+                >
+                  <Sparkles size={12} />
+                  Ask AI · m.{selectedMeasure}
+                </button>
+              )}
+              {playingMeasure !== null && (
+                <span className="badge mono" style={{ background: "var(--accent-brass-soft)", color: "var(--accent-brass)" }}>
+                  Playing m.{playingMeasure}
+                </span>
+              )}
+            </div>
           </div>
           <div className="preview-bar-grid">
             {previewTimings.map((mt) => {

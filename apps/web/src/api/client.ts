@@ -145,7 +145,12 @@ export async function fetchPracticeSessions(editionId?: string): Promise<Practic
 
 export async function patchOverlay(
   overlayId: string,
-  patch: { visible?: boolean; itemId?: string; status?: "proposed" | "accepted" | "rejected" }
+  patch: {
+    visible?: boolean;
+    itemId?: string;
+    status?: "proposed" | "accepted" | "rejected";
+    bulkStatus?: "accepted" | "rejected";
+  }
 ): Promise<ScoreOverlayLayer> {
   const data = await parseJsonOrThrow<{ overlay: ScoreOverlayLayer }>(
     await fetch(`/api/overlays/${encodeURIComponent(overlayId)}`, {
@@ -444,4 +449,29 @@ export async function importCatalogEntry(catalogId: string): Promise<{
     })
   );
 }
+
+export async function askMusicAssistant(payload: {
+  question: string;
+  editionIds: string[];
+  measureStart?: number | null;
+  measureEnd?: number | null;
+  sessionId?: string | null;
+  includeQualityJudge?: boolean;
+}): Promise<import("@musix/music-core").AssistantResponse> {
+  return parseJsonOrThrow(
+    await fetch("/api/ai/assistant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        question: payload.question,
+        editionIds: payload.editionIds,
+        measureStart: payload.measureStart ?? null,
+        measureEnd: payload.measureEnd ?? null,
+        sessionId: payload.sessionId ?? null,
+        includeQualityJudge: Boolean(payload.includeQualityJudge),
+      }),
+    })
+  );
+}
+
 

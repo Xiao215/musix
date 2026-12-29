@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from music21 import converter
 from music21.musicxml import m21ToXml
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 
 from services.mir_worker.aligner import align_performance_to_score
@@ -145,6 +145,7 @@ class OverlayPatchRequest(BaseModel):
     visible: bool | None = None
     itemId: str | None = None
     status: str | None = None
+    bulkStatus: str | None = None
 
 
 class PresignUploadRequest(BaseModel):
@@ -395,7 +396,13 @@ async def patch_overlay(overlay_id: str, req: OverlayPatchRequest):
             raise HTTPException(status_code=404, detail="Overlay not found")
         if req.visible is not None:
             overlay.visible = req.visible
-        if req.itemId and req.status in ("proposed", "accepted", "rejected"):
+        if req.bulkStatus in ("accepted", "rejected"):
+            items = json.loads(overlay.items_json or "[]")
+            for item in items:
+                if (item.get("status") or "proposed") == "proposed":
+                    item["status"] = req.bulkStatus
+            overlay.items_json = json.dumps(items)
+        elif req.itemId and req.status in ("proposed", "accepted", "rejected"):
             items = json.loads(overlay.items_json or "[]")
             for item in items:
                 if item.get("id") == req.itemId:
@@ -1834,5 +1841,108 @@ async def catalog_import(req: CatalogImportRequest):
         "quality": quality,
         "alreadyImported": False,
     }
+
+
+class MusicAssistantRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=2000)
+    editionIds: list[str] = Field(default_factory=list, max_length=4)
+    measureStart: int | None = Field(default=None, ge=0, le=999)
+    measureEnd: int | None = Field(default=None, ge=0, le=999)
+    sessionId: str | None = Field(default=None, max_length=64)
+    includeQualityJudge: bool = False
+
+
+_ASSISTANT_SCORE_CACHE: OrderedDict[tuple[str, str], object] = OrderedDict()
+_ASSISTANT_SCORE_CACHE_MAX = 32
+
+
+@app.post("/api/ai/assistant")
+async def ask_music_assistant(req: MusicAssistantRequest):
+    """Grounded Music Theory & Sheet Reference Assistant for the Antigravity-style AI Side Panel."""
+    from services.mir_worker.music_assistant import (
+        AssistantEditionInput,
+        build_music_assistant_response,
+    )
+
+    clean_question = req.question.strip()
+    if not clean_question:
+        raise HTTPException(status_code=422, detail="Question must not be empty.")
+    if (
+        req.measureStart is not None
+        and req.measureEnd is not None
+        and req.measureEnd < req.measureStart
+    ):
+        raise HTTPException(
+            status_code=422, detail="measureEnd must be greater than or equal to measureStart."
+        )
+    if any(len(eid) > 64 for eid in req.editionIds):
+        raise HTTPException(status_code=422, detail="Invalid edition ID length.")
+
+    ed_ids = list(dict.fromkeys([eid.strip() for eid in req.editionIds if eid.strip()]))[:4]
+    factory = get_session_factory()
+    loaded_raw: list[tuple[EditionRow, WorkRow, bytes, list[dict]]] = []
+    session_report: dict | None = None
+
+    async with factory() as session:
+        for eid in ed_ids:
+            ed = await session.get(EditionRow, eid)
+            if not ed:
+                continue
+            work = await session.get(WorkRow, ed.work_id)
+            if not work:
+                continue
+            try:
+                xml_bytes = await asyncio.to_thread(storage.get_bytes, ed.storage_key)
+            except Exception:
+                continue
+            ov_list = serialize_edition(ed)["overlays"]
+            loaded_raw.append((ed, work, xml_bytes, ov_list))
+
+        if req.sessionId:
+            s_row = await session.get(PracticeSessionRow, req.sessionId)
+            if s_row and s_row.report_json:
+                try:
+                    session_report = json.loads(s_row.report_json)
+                except Exception:
+                    session_report = None
+
+    def _run_assistant() -> dict:
+        edition_inputs: list[AssistantEditionInput] = []
+        for ed, work, xml_bytes, ov_list in loaded_raw:
+            cache_key = (ed.id, ed.storage_key)
+            parsed = _ASSISTANT_SCORE_CACHE.get(cache_key)
+            if parsed is not None:
+                _ASSISTANT_SCORE_CACHE.move_to_end(cache_key)
+            else:
+                try:
+                    parsed = parse_score_bytes(xml_bytes, f"{ed.id}.musicxml")
+                except Exception:
+                    continue
+                _ASSISTANT_SCORE_CACHE[cache_key] = parsed
+                while len(_ASSISTANT_SCORE_CACHE) > _ASSISTANT_SCORE_CACHE_MAX:
+                    _ASSISTANT_SCORE_CACHE.popitem(last=False)
+            edition_inputs.append(
+                AssistantEditionInput(
+                    edition_id=ed.id,
+                    work_title=work.title,
+                    composer=work.composer,
+                    edition_label=ed.label,
+                    genre_profile=work.genre_profile,
+                    score=parsed,  # type: ignore[arg-type]
+                    overlays=ov_list,
+                )
+            )
+        return build_music_assistant_response(
+            question=clean_question,
+            editions=edition_inputs,
+            measure_start=req.measureStart,
+            measure_end=req.measureEnd,
+            session_report=session_report,
+            include_quality_judge=req.includeQualityJudge,
+        )
+
+    return await asyncio.to_thread(_run_assistant)
+
+
 
 

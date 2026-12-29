@@ -397,3 +397,142 @@ export async function requestByokVisionMarkings(
     };
   }
 }
+
+export function extractMeasureCitations(text: string): number[] {
+  const nums = new Set<number>();
+  const re = /(?:\[m\.?\s*(\d{1,3})\]|\bm\.\s*(\d{1,3})\b)/gi;
+  let match: RegExpExecArray | null = null;
+  while ((match = re.exec(text)) !== null) {
+    const val = Number(match[1] ?? match[2]);
+    if (Number.isInteger(val) && val >= 1 && val <= 999) {
+      nums.add(val);
+    }
+  }
+  return Array.from(nums).sort((a, b) => a - b);
+}
+
+export interface ByokAssistantResult {
+  answer: string;
+  model: string;
+  citedMeasures: number[];
+  error?: string;
+}
+
+function normalizeChatHistoryForTurn(
+  history: Array<{ role: "user" | "assistant"; content: string }>
+): Array<{ role: "user" | "assistant"; content: string }> {
+  // Collapse consecutive same-role messages, drop leading assistant turns,
+  // and drop a trailing unanswered user turn so appending the new user turn
+  // always obeys strict user/assistant alternation (required by Anthropic /v1/messages).
+  const cleaned: Array<{ role: "user" | "assistant"; content: string }> = [];
+  for (const item of history.slice(-8)) {
+    const content = (item?.content ?? "").trim().slice(0, 1400);
+    if (!content) continue;
+    const role = item.role === "assistant" ? "assistant" : "user";
+    if (cleaned.length === 0 && role === "assistant") continue;
+    const prev = cleaned[cleaned.length - 1];
+    if (prev && prev.role === role) {
+      prev.content = `${prev.content}\n${content}`.slice(0, 1400);
+    } else {
+      cleaned.push({ role, content });
+    }
+  }
+  while (cleaned.length > 0 && cleaned[cleaned.length - 1].role === "user") {
+    cleaned.pop();
+  }
+  return cleaned.slice(-6);
+}
+
+export async function requestByokAssistantReply(
+  groundedSystemPrompt: string,
+  groundedUserPrompt: string,
+  history: Array<{ role: "user" | "assistant"; content: string }>,
+  settings: AppSettings,
+  proxyEndpoint = "/api/ai/proxy",
+  fetchImpl: typeof fetch = fetch
+): Promise<ByokAssistantResult | null> {
+  const baseUrl = settings.ai.baseUrl.replace(/\/+$/, "");
+  const model = settings.ai.coachModel.trim();
+  if (!baseUrl || !model) {
+    return null;
+  }
+  const preset = getProviderPreset(settings.ai.providerPreset);
+  const isAnthropic = preset.protocol === "anthropic";
+  const url = isAnthropic ? `${baseUrl}/messages` : `${baseUrl}/chat/completions`;
+  const recentHistory = normalizeChatHistoryForTurn(history);
+
+  const payload = isAnthropic
+    ? {
+        model,
+        max_tokens: 1000,
+        system: groundedSystemPrompt,
+        messages: [...recentHistory, { role: "user", content: groundedUserPrompt }],
+      }
+    : {
+        model,
+        temperature: 0.35,
+        messages: [
+          { role: "system", content: groundedSystemPrompt },
+          ...recentHistory,
+          { role: "user", content: groundedUserPrompt },
+        ],
+      };
+
+  try {
+    const res = await fetchImpl(proxyEndpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url,
+        method: "POST",
+        protocol: preset.protocol,
+        apiKey: settings.ai.apiKey,
+        payload,
+      }),
+    });
+    if (!res.ok) {
+      let detail = `AI provider returned HTTP ${res.status}`;
+      try {
+        const errBody = (await res.json()) as {
+          error?: string | { message?: string };
+          detail?: string;
+        };
+        if (typeof errBody.detail === "string") detail = errBody.detail;
+        else if (typeof errBody.error === "string") detail = errBody.error;
+        else if (errBody.error && typeof errBody.error.message === "string")
+          detail = errBody.error.message;
+      } catch {
+        // keep default
+      }
+      return { answer: "", model, citedMeasures: [], error: detail };
+    }
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+      content?: Array<{ type?: string; text?: string }>;
+    };
+    const rawText = isAnthropic
+      ? (data.content ?? []).map((b) => b.text ?? "").join("\n").trim()
+      : (data.choices?.[0]?.message?.content ?? "").trim();
+    if (!rawText) {
+      return {
+        answer: "",
+        model,
+        citedMeasures: [],
+        error: "AI provider returned an empty response.",
+      };
+    }
+    return {
+      answer: rawText,
+      model,
+      citedMeasures: extractMeasureCitations(rawText),
+    };
+  } catch (err) {
+    return {
+      answer: "",
+      model,
+      citedMeasures: [],
+      error: err instanceof Error ? err.message : "AI assistant request failed.",
+    };
+  }
+}
+

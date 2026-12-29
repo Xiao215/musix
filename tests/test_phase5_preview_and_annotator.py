@@ -298,6 +298,17 @@ async def test_phase5_api_preview_plan_range_headers_and_auto_annotate(tmp_path:
         assert "no-cache" in wav_rh.headers.get("cache-control", "")
         assert len(wav_rh.content) > 4000
 
+        # Atomic bulk Accept All overlay items in a single PATCH request
+        pedal_ov = next(ov for ov in ann_data["edition"]["overlays"] if ov["layerType"] == "ai_pedal")
+        bulk_res = await client.patch(
+            f"/api/overlays/{pedal_ov['id']}",
+            json={"bulkStatus": "accepted"},
+        )
+        assert bulk_res.status_code == 200
+        updated_items = bulk_res.json()["overlay"]["items"]
+        assert len(updated_items) >= 6
+        assert all(it["status"] == "accepted" for it in updated_items)
+
         # HTTP Range request returns 206 Partial Content for reliable browser seeking
         wav_partial = await client.get(
             f"/api/editions/{ed_id}/reference-audio?hands=right&applyOverlays=true",

@@ -27,6 +27,7 @@ import {
   scoreTierLabel,
   scoreTone,
   type AppSettings,
+  type AssistantAction,
   type EditionSummary,
   type GenreProfile,
   type PracticeSessionSummary,
@@ -55,6 +56,7 @@ import {
   type StorageInfo,
   type TrendsResponse,
 } from "./api/client";
+import { AiSidePanel } from "./components/AiSidePanel";
 import { AnalysisInspector } from "./components/AnalysisInspector";
 import { ProgressTrendChart } from "./components/ProgressTrendChart";
 import { ScoreViewer } from "./components/ScoreViewer";
@@ -83,6 +85,17 @@ export function App() {
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>("ai");
   const [uploadOpen, setUploadOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [aiPanelOpen, setAiPanelOpen] = useState(false);
+  const [aiPromptSeed, setAiPromptSeed] = useState<{
+    nonce: number;
+    measure?: number;
+    prompt?: string;
+  } | null>(null);
+  const [sheetTabSeed, setSheetTabSeed] = useState<{
+    nonce: number;
+    tab: "library" | "refine" | "draft" | "catalog";
+    editionId?: string;
+  } | null>(null);
 
   const [works, setWorks] = useState<WorkWithEditions[]>([]);
   const [selectedWorkId, setSelectedWorkId] = useState<string>("");
@@ -356,10 +369,7 @@ export function App() {
     const pending = targetOv.items.filter((it) => (it.status ?? "proposed") === "proposed");
     if (pending.length === 0) return;
     try {
-      let latest = targetOv;
-      for (const item of pending) {
-        latest = await patchOverlay(overlayId, { itemId: item.id, status: "accepted" });
-      }
+      const latest = await patchOverlay(overlayId, { bulkStatus: "accepted" });
       updateOverlayInState(latest);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : "Unable to accept overlay items.");
@@ -694,15 +704,143 @@ export function App() {
     }
   };
 
+  const handleJumpAiMeasure = (measure: number, editionId?: string) => {
+    if (editionId && editionId !== activeEdition?.id) {
+      const targetWork = works.find((w) => w.editions.some((e) => e.id === editionId));
+      if (targetWork) {
+        handleSelectWork(targetWork, editionId);
+      }
+    }
+    setView("studio");
+    const takeBar = activeSession?.report?.measureBreakdown?.find((m) => m.measure === measure);
+    if (takeBar && isTakeAudioActive && activeSession?.audioUrl && (!editionId || editionId === activeEdition?.id)) {
+      if (!audioRef.current) {
+        pendingSeekRef.current = { timeSec: Math.max(0, takeBar.startSec), autoPlay: true };
+        setSelectedMeasure(measure);
+      } else {
+        handleJumpToMeasure(measure, takeBar.startSec);
+      }
+      return;
+    }
+    const prevBar =
+      !editionId || editionId === activeEdition?.id
+        ? previewPlan?.measureTimings?.find((m) => m.measure === measure)
+        : undefined;
+    if (prevBar) {
+      if (!audioRef.current) {
+        pendingSeekRef.current = { timeSec: Math.max(0, prevBar.startSec), autoPlay: true };
+        setAudioSourceMode("reference");
+        setSelectedMeasure(measure);
+      } else {
+        handleSeekPreviewMeasure(measure, prevBar.startSec);
+      }
+    } else {
+      setSelectedMeasure(measure);
+    }
+  };
+
+  const handleExecuteAiAction = (action: AssistantAction) => {
+    const targetEdId = action.editionId || activeEdition?.id;
+    if (action.kind === "open_refine") {
+      setSheetTabSeed({
+        nonce: Date.now(),
+        tab: "refine",
+        editionId: targetEdId,
+      });
+      setView("library");
+      return;
+    }
+    if (action.kind === "auto_annotate") {
+      if (targetEdId && targetEdId !== activeEdition?.id) {
+        const targetWork = works.find((w) => w.editions.some((e) => e.id === targetEdId));
+        if (targetWork) {
+          handleSelectWork(targetWork, targetEdId);
+        }
+      }
+      setView("studio");
+      if (targetEdId) {
+        void (async () => {
+          setAutoAnnotating(true);
+          setBannerError(null);
+          try {
+            const targetWork = works.find((w) => w.editions.some((e) => e.id === targetEdId));
+            const res = await autoAnnotateSheetEdition(
+              targetEdId,
+              targetWork?.genreProfile ?? genreOverride
+            );
+            const refreshed = await fetchWorks();
+            setWorks(refreshed);
+            setAudioSourceMode("reference");
+            setPreviewApplyOverlays(true);
+            setPreviewRevision((v) => v + 1);
+            setStudioNotice(
+              `${res.pedalingStyle} — proposed ${res.summary.aiPedals} pedal mark(s), ` +
+                `${res.summary.referenceDynamics} dynamic(s), and ${res.summary.referenceTempo} rubato cue(s) ` +
+                `(Sheet Quality ${Math.round(res.beforeQuality.overallScore)} -> ${Math.round(res.projectedAfterQuality.overallScore)}/100).`
+            );
+          } catch (err) {
+            setBannerError(err instanceof Error ? err.message : "Auto-annotation failed.");
+          } finally {
+            setAutoAnnotating(false);
+          }
+        })();
+      }
+      return;
+    }
+    if (action.kind === "preview_measure" && action.measure !== undefined) {
+      handleJumpAiMeasure(action.measure, action.editionId);
+      return;
+    }
+    if (action.kind === "jump_measure" && action.measure !== undefined) {
+      handleJumpAiMeasure(action.measure, action.editionId);
+      return;
+    }
+    if (action.kind === "set_loop" && action.measure !== undefined) {
+      if (targetEdId && targetEdId !== activeEdition?.id) {
+        const targetWork = works.find((w) => w.editions.some((e) => e.id === targetEdId));
+        if (targetWork) {
+          handleSelectWork(targetWork, targetEdId);
+        }
+      }
+      setView("studio");
+      const startM = action.measure;
+      const endM = Math.max(startM, action.endMeasure ?? startM);
+      setLoopEnabled(true);
+      setLoopStartMeasure(startM);
+      setLoopEndMeasure(endM);
+      setSelectedMeasure(startM);
+      const bar = drillBarTimings.find((m) => m.measure === startM);
+      if (bar) {
+        if (!audioRef.current) {
+          pendingSeekRef.current = { timeSec: Math.max(0, bar.startSec), autoPlay: true };
+        } else {
+          seekAudioSafely(bar.startSec, true);
+        }
+      }
+    }
+  };
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Guard modal dialogs first so Ctrl+I and Escape never leak behind Settings/Upload modals
+      if (settingsOpen || uploadOpen) return;
+
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && (e.key === "i" || e.key === "I")) {
+        if (shortcutsOpen) return;
+        e.preventDefault();
+        setAiPanelOpen((v) => !v);
+        return;
+      }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "Escape") {
-        if (shortcutsOpen) setShortcutsOpen(false);
+        if (shortcutsOpen) {
+          setShortcutsOpen(false);
+        } else if (aiPanelOpen) {
+          setAiPanelOpen(false);
+        }
         return;
       }
       if (isEditableTarget(e.target)) return;
-      if (settingsOpen || uploadOpen) return;
 
       if (e.key === "?") {
         if (e.repeat) return;
@@ -760,7 +898,16 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [view, shortcutsOpen, settingsOpen, uploadOpen, playbackRate, audioDuration, activeSession?.audioUrl]);
+  }, [
+    view,
+    shortcutsOpen,
+    aiPanelOpen,
+    settingsOpen,
+    uploadOpen,
+    playbackRate,
+    audioDuration,
+    activeSession?.audioUrl,
+  ]);
 
   const activePreset = getProviderPreset(settings.ai.providerPreset);
   const byokConfigured = Boolean(
@@ -814,6 +961,17 @@ export function App() {
         </div>
 
         <div className="topbar-right">
+          <button
+            type="button"
+            className={`ai-topbar-btn ${aiPanelOpen ? "active" : ""}`}
+            aria-pressed={aiPanelOpen}
+            onClick={() => setAiPanelOpen((v) => !v)}
+            title="Toggle AI Sheet Assistant Side Panel (Ctrl+I / Cmd+I)"
+          >
+            <Sparkles size={14} />
+            Ask AI
+          </button>
+
           <button
             type="button"
             className="model-pill"
@@ -873,6 +1031,8 @@ export function App() {
         </div>
       )}
 
+      <div className="workspace-with-ai">
+        <div className="workspace-main-slot">
       {/* VIEW 1: PRACTICE STUDIO */}
       {view === "studio" && (
         <main className="studio-layout">
@@ -1150,6 +1310,14 @@ export function App() {
                   onAcceptAllOverlayItems={(ovId) => void handleAcceptAllOverlayItems(ovId)}
                   onAutoAnnotate={() => void handleAutoAnnotateInStudio()}
                   autoAnnotating={autoAnnotating}
+                  onAskAiMeasure={(m) => {
+                    setAiPanelOpen(true);
+                    setAiPromptSeed({
+                      nonce: Date.now(),
+                      measure: m,
+                      prompt: `Explain m.${m} — harmony, pedaling, and phrasing tips.`,
+                    });
+                  }}
                 />
 
                 {/* Section Drill Loop + WebAudio Metronome (works for BOTH Take & Sheet Preview!) */}
@@ -1411,6 +1579,7 @@ export function App() {
         <SheetStudioView
           works={works}
           activeEditionId={activeEdition?.id ?? ""}
+          externalTabSeed={sheetTabSeed}
           onOpenUpload={() => setUploadOpen(true)}
           onPracticeEdition={(work, editionId) => {
             handleSelectWork(work, editionId);
@@ -1621,6 +1790,27 @@ export function App() {
           )}
         </main>
       )}
+        </div>
+
+        <AiSidePanel
+          open={aiPanelOpen}
+          onClose={() => setAiPanelOpen(false)}
+          works={works}
+          activeWork={activeWork}
+          activeEdition={activeEdition}
+          selectedMeasure={selectedMeasure}
+          activeSession={activeSession}
+          settings={settings}
+          byokConfigured={byokConfigured}
+          externalPromptSeed={aiPromptSeed}
+          onOpenAiSettings={() => {
+            setSettingsInitialTab("ai");
+            setSettingsOpen(true);
+          }}
+          onJumpToMeasure={handleJumpAiMeasure}
+          onExecuteAction={handleExecuteAiAction}
+        />
+      </div>
 
       {settingsOpen && (
         <SettingsModal

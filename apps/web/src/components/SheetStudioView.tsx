@@ -49,6 +49,7 @@ type SheetStudioTab = "library" | "refine" | "draft" | "catalog";
 interface SheetStudioViewProps {
   works: WorkWithEditions[];
   activeEditionId: string;
+  externalTabSeed?: { nonce: number; tab: SheetStudioTab; editionId?: string } | null;
   onOpenUpload: () => void;
   onPracticeEdition: (work: WorkWithEditions, editionId: string) => void;
   onDeleteWork: (workId: string, title: string) => void;
@@ -171,6 +172,7 @@ function QualityReportCard({
 export function SheetStudioView({
   works,
   activeEditionId,
+  externalTabSeed,
   onOpenUpload,
   onPracticeEdition,
   onDeleteWork,
@@ -192,6 +194,14 @@ export function SheetStudioView({
   );
 
   const [targetEditionId, setTargetEditionId] = useState<string>(activeEditionId);
+
+  useEffect(() => {
+    if (!externalTabSeed) return;
+    setTab(externalTabSeed.tab);
+    if (externalTabSeed.editionId) {
+      setTargetEditionId(externalTabSeed.editionId);
+    }
+  }, [externalTabSeed]);
   const effectiveTargetId = useMemo(() => {
     if (allEditions.some((item) => item.edition.id === targetEditionId)) return targetEditionId;
     if (allEditions.some((item) => item.edition.id === activeEditionId)) return activeEditionId;

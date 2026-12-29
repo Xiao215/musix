@@ -14,8 +14,9 @@ const SHORTCUT_ITEMS: Array<{ keys: string[]; label: string; scope: string }> = 
   { keys: ["1"], label: "Open Practice Studio", scope: "Global" },
   { keys: ["2"], label: "Open Sheet Music Studio", scope: "Global" },
   { keys: ["3"], label: "Open Practice Progress", scope: "Global" },
+  { keys: ["Ctrl", "I"], label: "Toggle AI Sheet Assistant Side Panel (or Cmd+I)", scope: "Global" },
   { keys: ["?"], label: "Toggle Keyboard Shortcuts", scope: "Global" },
-  { keys: ["Esc"], label: "Close active dialog", scope: "Global" },
+  { keys: ["Esc"], label: "Close active dialog or AI panel", scope: "Global" },
 ];
 
 export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {

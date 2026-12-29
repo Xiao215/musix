@@ -307,4 +307,48 @@ export interface PreviewPlan {
   measureTimings: PreviewMeasureTiming[];
 }
 
+export type AssistantRefKind = "edition" | "measure_range" | "session" | "sheet_quality";
+
+export interface AssistantContextRef {
+  id: string;
+  kind: AssistantRefKind;
+  label: string;
+  editionId?: string;
+  measureStart?: number;
+  measureEnd?: number;
+  sessionId?: string;
+}
+
+export type AssistantActionKind =
+  | "jump_measure"
+  | "preview_measure"
+  | "auto_annotate"
+  | "open_refine"
+  | "set_loop";
+
+export interface AssistantAction {
+  kind: AssistantActionKind;
+  label: string;
+  editionId?: string;
+  measure?: number;
+  endMeasure?: number;
+}
+
+export interface AssistantChatTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface AssistantResponse {
+  answer: string;
+  source: "music_theory_engine" | "byok_llm";
+  model: string;
+  citedMeasures: number[];
+  actions: AssistantAction[];
+  groundedSystemPrompt: string;
+  groundedUserPrompt: string;
+  contextSummary: string;
+}
+
+
 
