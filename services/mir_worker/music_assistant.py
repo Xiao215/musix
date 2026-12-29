@@ -558,7 +558,7 @@ def build_music_assistant_response(
                 w_avg = round(_safe_float(weak.get("averageScore"), 0.0))
                 w_reason = weak.get("primaryCategory") or weak.get("primaryReason") or "targeted slow practice"
                 answer_parts.append(
-                    f"- **Priority Focus ({_cite(ws)}–{_cite(we)}):** Averaged **{w_avg}/100** "
+                    f"- **Priority Focus** ({_cite(ws)}–{_cite(we)}): Averaged **{w_avg}/100** "
                     f"(primary focus: **{w_reason}**)."
                 )
                 actions.append(

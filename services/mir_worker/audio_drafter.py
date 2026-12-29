@@ -317,12 +317,14 @@ def draft_score_from_audio(
     if lower.endswith((".mid", ".midi")):
         notes, pedals, duration_sec = transcribe_midi_bytes(raw_bytes)
         diagnostics.append(
-            f"Transcribed {len(notes)} exact MIDI notes and {len(pedals)} pedal spans."
+            f"Transcribed {len(notes)} exact MIDI notes and {len(pedals)} pedal "
+            f"{'span' if len(pedals) == 1 else 'spans'}."
         )
     else:
         notes, pedals, duration_sec = transcribe_audio_bytes(raw_bytes, filename)
         diagnostics.append(
-            f"Polyphonic audio transcriber extracted {len(notes)} note events and {len(pedals)} sustain pedal spans."
+            f"Polyphonic audio transcriber extracted {len(notes)} note events and "
+            f"{len(pedals)} sustain pedal {'span' if len(pedals) == 1 else 'spans'}."
         )
 
     if not notes:

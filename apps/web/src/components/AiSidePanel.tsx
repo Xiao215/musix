@@ -88,7 +88,11 @@ function renderInlineTokens(
         </button>
       );
     } else if (match[3]) {
-      parts.push(<strong key={`${keyPrefix}-b-${seq}`}>{match[3]}</strong>);
+      parts.push(
+        <strong key={`${keyPrefix}-b-${seq}`}>
+          {renderInlineTokens(match[3], `${keyPrefix}-b-${seq}`, onClickMeasure)}
+        </strong>
+      );
     } else if (match[4]) {
       parts.push(
         <code key={`${keyPrefix}-c-${seq}`} className="ai-inline-code mono">
@@ -96,7 +100,11 @@ function renderInlineTokens(
         </code>
       );
     } else if (match[5]) {
-      parts.push(<em key={`${keyPrefix}-i-${seq}`}>{match[5]}</em>);
+      parts.push(
+        <em key={`${keyPrefix}-i-${seq}`}>
+          {renderInlineTokens(match[5], `${keyPrefix}-i-${seq}`, onClickMeasure)}
+        </em>
+      );
     }
     lastIdx = tokenRe.lastIndex;
   }
@@ -218,13 +226,28 @@ export function AiSidePanel({
         // Switching pieces resets measure pin, previous take report, and old sheet_quality target
         return [primaryRef];
       }
-      // Prune deleted editions or stale sessions without clobbering user's multi-sheet pins
-      const pruned = prev.filter((r) => {
-        if (r.kind === "edition") return Boolean(r.editionId && validEditionIds.has(r.editionId));
-        if (r.kind === "session") return Boolean(activeSession && r.sessionId === activeSession.id);
-        if (r.kind === "sheet_quality") return r.editionId === activeEdition.id;
-        return true;
-      });
+      // Prune deleted editions and refresh attached session chip when a new take finishes
+      const pruned = prev
+        .filter((r) => {
+          if (r.kind === "edition") return Boolean(r.editionId && validEditionIds.has(r.editionId));
+          if (r.kind === "session") return Boolean(activeSession);
+          if (r.kind === "sheet_quality") return r.editionId === activeEdition.id;
+          return true;
+        })
+        .map((r) => {
+          if (r.kind === "session" && activeSession) {
+            const latestScore = Math.round(
+              activeSession.report?.scores.overall ?? activeSession.overallScore
+            );
+            return {
+              ...r,
+              id: `session:${activeSession.id}`,
+              label: `Latest Take (${latestScore}/100)`,
+              sessionId: activeSession.id,
+            };
+          }
+          return r;
+        });
       return pruned;
     });
   }, [activeEdition, activeWork, works, activeSession]);

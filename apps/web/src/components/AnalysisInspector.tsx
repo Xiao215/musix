@@ -370,7 +370,7 @@ export function AnalysisInspector({
           </button>
           <button
             type="button"
-            className="btn btn-ghost btn-sm"
+            className="btn btn-sm"
             onClick={() =>
               triggerTextDownload(
                 JSON.stringify(report, null, 2),
@@ -379,6 +379,7 @@ export function AnalysisInspector({
               )
             }
           >
+            <Download size={12} />
             JSON
           </button>
         </div>

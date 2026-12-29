@@ -742,7 +742,7 @@ export function SheetStudioView({
               </button>
               <button
                 type="button"
-                className="btn btn-ghost"
+                className="btn"
                 disabled={refineBusy || !effectiveTargetId}
                 onClick={() => void handleJudgeOnly()}
               >
@@ -797,7 +797,7 @@ export function SheetStudioView({
                 <audio
                   key={`${effectiveTargetId}-${auditionHands}-${auditionWithOverlays}-${auditionRev}-${selectedOverlayHash}`}
                   controls
-                  preload="none"
+                  preload="metadata"
                   style={{ height: 34, width: "100%", maxWidth: 420 }}
                   src={getEditionReferenceAudioUrl(effectiveTargetId, {
                     hands: auditionHands,
@@ -893,7 +893,9 @@ export function SheetStudioView({
                     individual items or materialize all proposed refinements into a new clean Edition.
                   </p>
                 </div>
-                <span className="badge mono">{applicableAcceptedCount} accepted</span>
+                <span className="badge mono">
+                  {applicableAcceptedCount} ready to materialize
+                </span>
               </div>
 
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
