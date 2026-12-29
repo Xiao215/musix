@@ -56,8 +56,10 @@ import { ScoreViewer } from "./components/ScoreViewer";
 import { SectionDrillBar } from "./components/SectionDrillBar";
 import { SettingsModal } from "./components/SettingsModal";
 import { SheetStudioView } from "./components/SheetStudioView";
+import { ShortcutsModal } from "./components/ShortcutsModal";
 import { UploadSheetModal } from "./components/UploadSheetModal";
 import { usePracticeCapture } from "./hooks/usePracticeCapture";
+import { isEditableTarget } from "./utils/exportReport";
 
 type PrimaryView = "studio" | "library" | "progress";
 
@@ -75,6 +77,7 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>("ai");
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
   const [works, setWorks] = useState<WorkWithEditions[]>([]);
   const [selectedWorkId, setSelectedWorkId] = useState<string>("");
@@ -529,6 +532,74 @@ export function App() {
     }
   };
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "Escape") {
+        if (shortcutsOpen) setShortcutsOpen(false);
+        return;
+      }
+      if (isEditableTarget(e.target)) return;
+      if (settingsOpen || uploadOpen) return;
+
+      if (e.key === "?") {
+        if (e.repeat) return;
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+        return;
+      }
+      if (shortcutsOpen) return;
+
+      if (e.key === "1") {
+        setView("studio");
+        return;
+      }
+      if (e.key === "2") {
+        setView("library");
+        return;
+      }
+      if (e.key === "3") {
+        setView("progress");
+        return;
+      }
+
+      if (view !== "studio") return;
+      if (e.key === " " && audioRef.current) {
+        if (e.repeat) return;
+        e.preventDefault();
+        const el = audioRef.current;
+        if (el.paused) {
+          el.playbackRate = playbackRate;
+          void el.play().then(() => setIsPlaying(true)).catch(() => {});
+        } else {
+          el.pause();
+          setIsPlaying(false);
+        }
+      } else if ((e.key === "j" || e.key === "J") && audioRef.current) {
+        e.preventDefault();
+        const next = Math.max(0, audioRef.current.currentTime - 2);
+        audioRef.current.currentTime = next;
+        setPlayTime(next);
+      } else if ((e.key === "l" || e.key === "L") && audioRef.current) {
+        e.preventDefault();
+        const dur = audioRef.current.duration || audioDuration || 9999;
+        const next = Math.min(dur, audioRef.current.currentTime + 2);
+        audioRef.current.currentTime = next;
+        setPlayTime(next);
+      } else if ((e.key === "a" || e.key === "A") && activeSession?.audioUrl) {
+        if (e.repeat) return;
+        setAudioSourceMode("take");
+        resetAudioTransport();
+      } else if (e.key === "b" || e.key === "B") {
+        if (e.repeat) return;
+        setAudioSourceMode("reference");
+        resetAudioTransport();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [view, shortcutsOpen, settingsOpen, uploadOpen, playbackRate, audioDuration, activeSession?.audioUrl]);
+
   const activePreset = getProviderPreset(settings.ai.providerPreset);
   const byokConfigured = Boolean(
     settings.ai.baseUrl &&
@@ -596,6 +667,16 @@ export function App() {
                 ? `${activePreset.shortLabel} · ${settings.ai.coachModel}`
                 : "Connect AI Model"}
             </span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-icon"
+            onClick={() => setShortcutsOpen(true)}
+            aria-label="Keyboard Shortcuts"
+            title="Keyboard Shortcuts (?)"
+          >
+            <Keyboard size={16} />
           </button>
 
           <button
@@ -934,7 +1015,12 @@ export function App() {
                       onTimeUpdate={(e) => {
                         const cur = e.currentTarget.currentTime;
                         setPlayTime(cur);
-                        if (audioSourceMode === "take" && loopEnabled && currentReport) {
+                        if (
+                          audioSourceMode === "take" &&
+                          activeSession?.audioUrl &&
+                          loopEnabled &&
+                          currentReport
+                        ) {
                           const startBar = currentReport.measureBreakdown.find(
                             (m) => m.measure === loopStartMeasure
                           );
@@ -962,7 +1048,12 @@ export function App() {
                         }
                       }}
                       onEnded={(e) => {
-                        if (audioSourceMode === "take" && loopEnabled && currentReport) {
+                        if (
+                          audioSourceMode === "take" &&
+                          activeSession?.audioUrl &&
+                          loopEnabled &&
+                          currentReport
+                        ) {
                           const startBar = currentReport.measureBreakdown.find(
                             (m) => m.measure === loopStartMeasure
                           );
@@ -1335,6 +1426,8 @@ export function App() {
           onClose={() => setUploadOpen(false)}
         />
       )}
+
+      <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
     </div>
   );
 }

@@ -568,11 +568,12 @@ async def omr_import_sheet(
             )
             session.add(edition)
             await session.commit()
+            session.expire_all()
             reloaded_work = (
-                await session.execute(select(WorkRow).where(WorkRow.id == work.id))
+                await session.execute(select(WorkRow).where(WorkRow.id == work_id))
             ).scalar_one()
             reloaded_ed = (
-                await session.execute(select(EditionRow).where(EditionRow.id == edition.id))
+                await session.execute(select(EditionRow).where(EditionRow.id == edition_id))
             ).scalar_one()
     except Exception:
         for k in written_keys:

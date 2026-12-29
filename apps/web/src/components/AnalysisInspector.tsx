@@ -3,6 +3,7 @@ import {
   Activity,
   AlertCircle,
   CheckCircle2,
+  Download,
   Loader2,
   Music2,
   Sparkles,
@@ -15,6 +16,11 @@ import {
   type AnalysisReport,
   type IssueCategory,
 } from "@musix/music-core";
+import {
+  formatReportAsMarkdown,
+  sanitizeReportFilename,
+  triggerTextDownload,
+} from "../utils/exportReport";
 
 interface AnalysisInspectorProps {
   report: AnalysisReport | null;
@@ -333,6 +339,49 @@ export function AnalysisInspector({
             ))}
           </div>
         )}
+      </div>
+
+      {/* Export Report */}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          paddingTop: 10,
+          borderTop: "1px solid var(--border-hairline)",
+        }}
+      >
+        <span className="section-label">Export Report</span>
+        <div style={{ display: "inline-flex", gap: 6 }}>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() =>
+              triggerTextDownload(
+                formatReportAsMarkdown(report),
+                sanitizeReportFilename(report.workTitle, "md"),
+                "text/markdown;charset=utf-8"
+              )
+            }
+          >
+            <Download size={12} />
+            Markdown
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() =>
+              triggerTextDownload(
+                JSON.stringify(report, null, 2),
+                sanitizeReportFilename(report.workTitle, "json"),
+                "application/json;charset=utf-8"
+              )
+            }
+          >
+            JSON
+          </button>
+        </div>
       </div>
     </aside>
   );
