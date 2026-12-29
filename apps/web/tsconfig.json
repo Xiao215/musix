@@ -1,0 +1,12 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "noEmit": true,
+    "types": ["vite/client", "node"],
+    "paths": {
+      "@musix/music-core": ["../../packages/music-core/src/index.ts"]
+    }
+  },
+  "include": ["src"]
+}

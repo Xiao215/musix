@@ -1,0 +1,25 @@
+{
+  "name": "musix-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@12.21.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "node scripts/dev-full.mjs",
+    "dev:web": "pnpm --filter @musix/web dev",
+    "dev:api": ".venv/bin/uvicorn services.api.app.main:app --reload --host 127.0.0.1 --port 8000",
+    "build": "pnpm --filter @musix/music-core build && pnpm --filter @musix/web build",
+    "typecheck": "pnpm --filter @musix/music-core build && pnpm -r typecheck",
+    "test:ts": "pnpm --filter @musix/music-core test && pnpm --filter @musix/web test",
+    "test:py": ".venv/bin/pytest -v",
+    "test:py:cov": ".venv/bin/pytest --cov=services --cov-report=term-missing",
+    "lint:py": ".venv/bin/ruff check services tests",
+    "check": "pnpm typecheck && pnpm test:ts && pnpm test:py && pnpm lint:py && pnpm build"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}
