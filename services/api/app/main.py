@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+import wave
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -51,6 +53,28 @@ AUDIO_MIME_BY_EXT: dict[str, str] = {
     "ogg": "audio/ogg",
     "opus": "audio/opus",
 }
+
+ALLOWED_AUDIO_MIDI_EXTS = set(AUDIO_MIME_BY_EXT.keys()) | {"mid", "midi"}
+_DECODE_ERRORS = (ValueError, EOFError, OSError, KeyError, RuntimeError, wave.Error)
+
+# Bounded LRU cache for synthesized studio reference WAVs keyed by (edition_id, storage_key)
+_REFERENCE_AUDIO_CACHE: OrderedDict[tuple[str, str], bytes] = OrderedDict()
+_MAX_REF_AUDIO_CACHE = 16
+
+
+def _validate_audio_or_midi_upload(filename: str, raw_bytes: bytes) -> str:
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded audio/MIDI file is empty.")
+    ext = Path(filename.lower()).suffix.lstrip(".")
+    if ext not in ALLOWED_AUDIO_MIDI_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Unsupported audio/MIDI format '.{ext or 'unknown'}'. "
+                f"Supported formats: {', '.join(sorted(ALLOWED_AUDIO_MIDI_EXTS))}."
+            ),
+        )
+    return ext
 
 
 async def _read_bounded_upload(upload: UploadFile, max_bytes: int) -> bytes:
@@ -324,13 +348,15 @@ async def upload_sheet(
             pitch_contour_hash=parsed.pitch_contour_hash,
             storage_key=storage_key,
         )
+        target_work_id = target_work.id
         session.add(edition)
         await session.commit()
+        session.expire_all()
         reloaded_work = (
-            await session.execute(select(WorkRow).where(WorkRow.id == target_work.id))
+            await session.execute(select(WorkRow).where(WorkRow.id == target_work_id))
         ).scalar_one()
         reloaded_ed = (
-            await session.execute(select(EditionRow).where(EditionRow.id == edition.id))
+            await session.execute(select(EditionRow).where(EditionRow.id == edition_id))
         ).scalar_one()
         return {
             "work": serialize_work(reloaded_work),
@@ -339,19 +365,25 @@ async def upload_sheet(
 
 
 @app.get("/api/editions/{edition_id}/musicxml")
-async def get_edition_musicxml(edition_id: str):
+async def get_edition_musicxml(edition_id: str, download: bool = False):
     factory = get_session_factory()
     async with factory() as session:
         edition = await session.get(EditionRow, edition_id)
         if not edition:
             raise HTTPException(status_code=404, detail="Edition not found")
+        work = await session.get(WorkRow, edition.work_id)
         try:
             xml_bytes = await asyncio.to_thread(storage.get_bytes, edition.storage_key)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Stored MusicXML missing") from exc
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Storage error: {exc}") from exc
-        return Response(content=xml_bytes, media_type="application/xml")
+        headers = {}
+        if download:
+            base = (work.title if work else edition.label) or edition.id
+            safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in base).strip("_")[:64] or "score"
+            headers["Content-Disposition"] = f'attachment; filename="{safe}.musicxml"'
+        return Response(content=xml_bytes, media_type="application/xml", headers=headers)
 
 
 @app.patch("/api/overlays/{overlay_id}")
@@ -711,13 +743,11 @@ async def analyze_practice_file(
     inputSource: str = Form("audio_upload"),
 ):
     raw_bytes = await _read_bounded_upload(file, MAX_AUDIO_UPLOAD_BYTES)
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Practice recording is empty")
     filename = file.filename or "take.wav"
-    lower = filename.lower()
+    ext = _validate_audio_or_midi_upload(filename, raw_bytes)
 
     try:
-        if lower.endswith((".mid", ".midi")):
+        if ext in ("mid", "midi"):
             notes, pedals, duration_sec = await asyncio.to_thread(transcribe_midi_bytes, raw_bytes)
             src = "midi_upload"
             audio_ext = "mid"
@@ -727,11 +757,10 @@ async def analyze_practice_file(
                 transcribe_audio_bytes, raw_bytes, filename
             )
             src = inputSource if inputSource in ("audio_mic", "audio_upload") else "audio_upload"
-            ext = Path(lower).suffix.lstrip(".")
             audio_ext = ext if ext in AUDIO_MIME_BY_EXT else "wav"
             replay_bytes = raw_bytes
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except _DECODE_ERRORS as exc:
+        raise HTTPException(status_code=422, detail=f"Could not decode audio/MIDI: {exc}") from exc
 
     return await _run_and_persist_analysis(
         edition_id=editionId,
@@ -809,22 +838,32 @@ async def generate_demo_practice_take(req: DemoTakeRequest):
                 PerformedNote(midi=midi, onset_sec=onset, offset_sec=onset + dur, velocity=vel)
             )
 
-        sec_per_m = sec_per_q * 4.0
+        beats_per_bar = (
+            score.measures[0].expected_quarters
+            if score.measures and score.measures[0].expected_quarters > 0
+            else 4.0
+        )
+        sec_per_m = sec_per_q * beats_per_bar
         if req.scenario == "blurred_pedal":
             pedals = [
                 PerformedPedal(
                     onset_sec=0.12, offset_sec=max(4.0, score.measure_count * sec_per_m), depth=1.0
                 )
             ]
-        else:
+        elif score.pedal_marks:
             pedals = [
                 PerformedPedal(
-                    onset_sec=0.20 + m * sec_per_m,
-                    offset_sec=0.17 + (m + 1) * sec_per_m,
+                    onset_sec=pm.offset_start_quarters * sec_per_q + 0.18,
+                    offset_sec=max(
+                        pm.offset_start_quarters * sec_per_q + 0.45,
+                        pm.offset_end_quarters * sec_per_q + 0.12,
+                    ),
                     depth=0.9,
                 )
-                for m in range(max(1, score.measure_count - 1))
+                for pm in score.pedal_marks
             ]
+        else:
+            pedals = []
 
         audio, sr = synthesize_piano_audio(perf_notes, pedals=pedals, sample_rate=22050)
         wav_bytes = audio_to_wav_bytes(audio, sr)
@@ -908,3 +947,661 @@ async def delete_session(session_id: str):
     if audio_key:
         await asyncio.to_thread(storage.delete_key, audio_key)
     return {"ok": True}
+
+
+# ------------------------------------------------------------------
+# Phase 3: Reference Audio A/B, Audio Refinement, Drafting, Sheet Judge & Open Catalog
+# ------------------------------------------------------------------
+
+
+def _synthesize_clean_reference_for_score(
+    score,
+) -> tuple[bytes, list[PerformedNote], list[PerformedPedal]]:
+    sec_per_q = 60.0 / max(40.0, score.tempo_bpm)
+    perf_notes: list[PerformedNote] = []
+    for n in score.notes:
+        onset = n.offset_quarters * sec_per_q + 0.12
+        dur = n.duration_quarters * sec_per_q * (0.45 if "staccato" in n.articulations else 0.90)
+        vel = 36.0 + n.expected_velocity_norm * 70.0 + (10.0 if n.is_melody else 0.0)
+        vel = max(24.0, min(118.0, vel))
+        perf_notes.append(
+            PerformedNote(midi=n.midi, onset_sec=onset, offset_sec=onset + dur, velocity=vel)
+        )
+    pedals: list[PerformedPedal] = []
+    if score.pedal_marks:
+        for pm in score.pedal_marks:
+            pedals.append(
+                PerformedPedal(
+                    onset_sec=pm.offset_start_quarters * sec_per_q + 0.16,
+                    offset_sec=max(
+                        pm.offset_start_quarters * sec_per_q + 0.45,
+                        pm.offset_end_quarters * sec_per_q + 0.10,
+                    ),
+                    depth=0.9,
+                )
+            )
+    audio, sr = synthesize_piano_audio(perf_notes, pedals=pedals, sample_rate=22050)
+    return audio_to_wav_bytes(audio, sr), perf_notes, pedals
+
+
+@app.get("/api/editions/{edition_id}/reference-audio")
+async def get_edition_reference_audio(edition_id: str):
+    """Synthesize (and LRU-cache) a clean studio reference WAV for A/B comparison against practice takes."""
+    factory = get_session_factory()
+    async with factory() as session:
+        edition = await session.get(EditionRow, edition_id)
+        if not edition:
+            raise HTTPException(status_code=404, detail="Edition not found")
+        cache_key = (edition.id, edition.storage_key)
+        cached = _REFERENCE_AUDIO_CACHE.get(cache_key)
+        if cached is not None:
+            _REFERENCE_AUDIO_CACHE.move_to_end(cache_key)
+            return Response(
+                content=cached,
+                media_type="audio/wav",
+                headers={"Cache-Control": "private, max-age=3600"},
+            )
+        try:
+            xml_bytes = await asyncio.to_thread(storage.get_bytes, edition.storage_key)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Stored MusicXML missing") from exc
+
+    def _build() -> bytes:
+        parsed = parse_score_bytes(xml_bytes, f"{edition_id}.musicxml")
+        wav_bytes, _, _ = _synthesize_clean_reference_for_score(parsed)
+        return wav_bytes
+
+    wav_bytes = await asyncio.to_thread(_build)
+    _REFERENCE_AUDIO_CACHE[cache_key] = wav_bytes
+    while len(_REFERENCE_AUDIO_CACHE) > _MAX_REF_AUDIO_CACHE:
+        _REFERENCE_AUDIO_CACHE.popitem(last=False)
+    return Response(
+        content=wav_bytes,
+        media_type="audio/wav",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@app.post("/api/sheets/{edition_id}/judge")
+async def judge_sheet_edition(
+    edition_id: str,
+    file: UploadFile | None = File(default=None),
+):
+    """Evaluate a sheet edition's engraving cleanliness, expressive detail, playability, and optional audio fidelity."""
+    from services.mir_worker.score_refiner import judge_sheet_quality
+
+    factory = get_session_factory()
+    async with factory() as session:
+        edition = await session.get(EditionRow, edition_id)
+        if not edition:
+            raise HTTPException(status_code=404, detail="Edition not found")
+        try:
+            xml_bytes = await asyncio.to_thread(storage.get_bytes, edition.storage_key)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Stored MusicXML missing") from exc
+
+    ref_bytes: bytes | None = None
+    ref_filename = ""
+    ref_ext = ""
+    if file is not None and (file.filename or ""):
+        ref_bytes = await _read_bounded_upload(file, MAX_AUDIO_UPLOAD_BYTES)
+        ref_filename = file.filename or "reference.wav"
+        ref_ext = _validate_audio_or_midi_upload(ref_filename, ref_bytes)
+
+    def _run_judge() -> dict:
+        parsed = parse_score_bytes(xml_bytes, f"{edition_id}.musicxml")
+        ref_notes = None
+        ref_pedals = None
+        ref_dur = None
+        if ref_bytes is not None:
+            if ref_ext in ("mid", "midi"):
+                ref_notes, ref_pedals, ref_dur = transcribe_midi_bytes(ref_bytes)
+            else:
+                ref_notes, ref_pedals, ref_dur = transcribe_audio_bytes(ref_bytes, ref_filename)
+        return judge_sheet_quality(
+            parsed,
+            reference_notes=ref_notes,
+            reference_pedals=ref_pedals,
+            reference_duration_sec=ref_dur,
+        )
+
+    try:
+        report = await asyncio.to_thread(_run_judge)
+    except _DECODE_ERRORS as exc:
+        raise HTTPException(status_code=422, detail=f"Could not decode reference audio/MIDI: {exc}") from exc
+
+    return {"editionId": edition_id, "quality": report}
+
+
+@app.post("/api/sheets/{edition_id}/refine-from-audio")
+async def refine_sheet_from_audio(
+    edition_id: str,
+    file: UploadFile | None = File(default=None),
+    demoReference: str = Form(""),
+):
+    """Align reference piano audio/MIDI to an edition and persist AI Pedal, Dynamics, Tempo, and Score Diff overlays."""
+    from services.mir_worker.sample_scores import build_lyric_etude_musicxml
+    from services.mir_worker.score_refiner import refine_score_with_audio
+
+    factory = get_session_factory()
+    async with factory() as session:
+        edition = await session.get(EditionRow, edition_id)
+        if not edition:
+            raise HTTPException(status_code=404, detail="Edition not found")
+        ed_label = edition.label
+        ed_source_type = edition.source_type
+        ed_source_key = edition.source_storage_key
+        try:
+            xml_bytes = await asyncio.to_thread(storage.get_bytes, edition.storage_key)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Stored MusicXML missing") from exc
+
+    ref_bytes: bytes | None = None
+    ref_filename = "reference.wav"
+    ref_ext = ""
+    if file is not None and (file.filename or ""):
+        ref_bytes = await _read_bounded_upload(file, MAX_AUDIO_UPLOAD_BYTES)
+        ref_filename = file.filename or "reference.wav"
+        ref_ext = _validate_audio_or_midi_upload(ref_filename, ref_bytes)
+
+    demo_mode = demoReference.strip().lower()
+    if ref_bytes is None and demo_mode not in ("true", "1", "yes", "clean_lyric"):
+        raise HTTPException(
+            status_code=400,
+            detail="Upload a reference piano audio/MIDI file or set demoReference=true.",
+        )
+
+    stored_audio_bytes: bytes | None = None
+    stored_audio_ext = ""
+    if ref_bytes is None and ed_source_type == "audio_draft" and ed_source_key:
+        ext = Path(ed_source_key.lower()).suffix.lstrip(".")
+        if ext in ALLOWED_AUDIO_MIDI_EXTS:
+            try:
+                stored_audio_bytes = await asyncio.to_thread(storage.get_bytes, ed_source_key)
+                stored_audio_ext = ext
+            except Exception:
+                stored_audio_bytes = None
+
+    def _run_refinement():
+        parsed = parse_score_bytes(xml_bytes, f"{edition_id}.musicxml")
+        if ref_bytes is not None:
+            if ref_ext in ("mid", "midi"):
+                notes, pedals, dur = transcribe_midi_bytes(ref_bytes)
+            else:
+                notes, pedals, dur = transcribe_audio_bytes(ref_bytes, ref_filename)
+            source_tag = f"audio_ref:{ref_filename[:48]}"
+        elif stored_audio_bytes is not None:
+            # Refine audio_draft against its own original uploaded/drafted recording (never cross-contaminate!)
+            if stored_audio_ext in ("mid", "midi"):
+                notes, pedals, dur = transcribe_midi_bytes(stored_audio_bytes)
+            else:
+                notes, pedals, dur = transcribe_audio_bytes(
+                    stored_audio_bytes, f"source.{stored_audio_ext}"
+                )
+            source_tag = "audio_ref:draft_source_audio"
+        else:
+            # Only substitute clean Lyric Etude for the explicit benchmark rough draft (never for other works/drafts!)
+            is_lyric_benchmark = demo_mode == "clean_lyric" or (
+                ed_label == "Unannotated Rough Draft"
+                and parsed.title == "Lyric Etude (Rough Community Draft)"
+            )
+            ref_xml = build_lyric_etude_musicxml() if is_lyric_benchmark else xml_bytes
+            ref_parsed = parse_score_bytes(ref_xml, "reference.musicxml")
+            wav_bytes, _, _ = _synthesize_clean_reference_for_score(ref_parsed)
+            notes, pedals, dur = transcribe_audio_bytes(wav_bytes, "studio_reference.wav")
+            source_tag = "audio_ref:studio_reference"
+        result = refine_score_with_audio(parsed, notes, pedals, dur)
+        return result, source_tag
+
+    try:
+        ref_result, source_tag = await asyncio.to_thread(_run_refinement)
+    except _DECODE_ERRORS as exc:
+        raise HTTPException(
+            status_code=422, detail=f"Could not decode reference audio/MIDI: {exc}"
+        ) from exc
+
+    layer_specs = [
+        ("score_diff", "Audio Score Diff Proposals", ref_result.score_diffs),
+        ("reference_dynamics", "Reference Audio Dynamics", ref_result.reference_dynamics),
+        ("ai_pedal", "AI Reference Pedal", ref_result.ai_pedals),
+        ("reference_tempo", "Reference Tempo & Rubato", ref_result.reference_tempo),
+    ]
+
+    async with factory() as session:
+        ed = await session.get(EditionRow, edition_id)
+        if not ed:
+            raise HTTPException(status_code=404, detail="Edition not found")
+        existing_ovs = (
+            await session.execute(select(OverlayRow).where(OverlayRow.edition_id == edition_id))
+        ).scalars().all()
+        for ov in existing_ovs:
+            if ov.source.startswith("audio_ref:"):
+                await session.delete(ov)
+
+        for l_type, l_name, items in layer_specs:
+            if not items:
+                continue
+            ov = OverlayRow(
+                id=f"ov-{uuid.uuid4().hex[:10]}",
+                edition_id=edition_id,
+                layer_type=l_type,
+                name=l_name,
+                source=source_tag,
+                visible=True,
+                items_json=json.dumps(items),
+            )
+            session.add(ov)
+
+        await session.commit()
+        session.expire_all()
+        reloaded_ed = (
+            await session.execute(select(EditionRow).where(EditionRow.id == edition_id))
+        ).scalar_one()
+
+    return {
+        "edition": serialize_edition(reloaded_ed),
+        "quality": ref_result.quality_report,
+        "summary": {
+            "scoreDiffs": len(ref_result.score_diffs),
+            "aiPedals": len(ref_result.ai_pedals),
+            "referenceDynamics": len(ref_result.reference_dynamics),
+            "referenceTempo": len(ref_result.reference_tempo),
+            "alignedMeasures": list(ref_result.aligned_measures),
+        },
+    }
+
+
+class ApplyRefinementsRequest(BaseModel):
+    editionLabel: str = "Audio-Refined Clean Edition"
+    acceptAllProposed: bool = False
+    includeDynamics: bool = True
+    includePedals: bool = True
+    includeTempos: bool = True
+
+
+@app.post("/api/sheets/{edition_id}/apply-refinements")
+async def apply_sheet_refinements(edition_id: str, req: ApplyRefinementsRequest):
+    """Materialize accepted Score Diff, Dynamics, AI Pedal, and Tempo overlays into a new clean Edition."""
+    from services.mir_worker.score_refiner import apply_refinements_to_musicxml, judge_sheet_quality
+
+    factory = get_session_factory()
+    async with factory() as session:
+        edition = await session.get(EditionRow, edition_id)
+        if not edition:
+            raise HTTPException(status_code=404, detail="Edition not found")
+        work = await session.get(WorkRow, edition.work_id)
+        if not work:
+            raise HTTPException(status_code=404, detail="Parent work not found")
+        try:
+            xml_bytes = await asyncio.to_thread(storage.get_bytes, edition.storage_key)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Stored MusicXML missing") from exc
+
+        accepted_diffs: list[dict] = []
+        accepted_dynamics: list[dict] = []
+        accepted_pedals: list[dict] = []
+        accepted_tempos: list[dict] = []
+        allowed_statuses = {"accepted", "proposed"} if req.acceptAllProposed else {"accepted"}
+
+        for ov in edition.overlays:
+            items = json.loads(ov.items_json or "[]")
+            chosen = [it for it in items if it.get("status", "proposed") in allowed_statuses]
+            if ov.layer_type == "score_diff":
+                accepted_diffs.extend(chosen)
+            elif ov.layer_type == "reference_dynamics" and req.includeDynamics:
+                accepted_dynamics.extend(chosen)
+            elif ov.layer_type == "ai_pedal" and req.includePedals:
+                accepted_pedals.extend(chosen)
+            elif ov.layer_type == "reference_tempo" and req.includeTempos:
+                accepted_tempos.extend(chosen)
+
+    if not accepted_diffs and not accepted_dynamics and not accepted_pedals and not accepted_tempos:
+        raise HTTPException(
+            status_code=400,
+            detail="No accepted refinement items found. Accept at least one overlay item (or enable acceptAllProposed).",
+        )
+
+    def _apply_and_parse():
+        new_xml, changes = apply_refinements_to_musicxml(
+            xml_bytes,
+            accepted_diffs=accepted_diffs,
+            accepted_dynamics=accepted_dynamics,
+            accepted_pedals=accepted_pedals,
+            accepted_tempos=accepted_tempos,
+        )
+        parsed = parse_score_bytes(new_xml, f"{work.title}.musicxml")
+        quality = judge_sheet_quality(parsed)
+        return new_xml, changes, parsed, quality
+
+    try:
+        new_xml, applied_changes, parsed, quality = await asyncio.to_thread(_apply_and_parse)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Failed to apply refinements: {exc}") from exc
+
+    new_edition_id = f"ed-{uuid.uuid4().hex[:10]}"
+    storage_key = f"sheets/{work.id}/{new_edition_id}/canonical.musicxml"
+    await asyncio.to_thread(
+        storage.put_bytes,
+        storage_key,
+        new_xml,
+        "application/vnd.recordare.musicxml+xml",
+    )
+
+    try:
+        work_id_str = work.id
+        async with factory() as session:
+            new_ed = EditionRow(
+                id=new_edition_id,
+                work_id=work_id_str,
+                label=req.editionLabel.strip() or "Audio-Refined Clean Edition",
+                source_type="musicxml",
+                measure_count=parsed.measure_count,
+                key_signature=parsed.key_signature,
+                time_signature=parsed.time_signature,
+                tempo_bpm=parsed.tempo_bpm,
+                has_dynamics=len(parsed.dynamics) > 0,
+                has_pedal_markings=len(parsed.pedal_marks) > 0,
+                qa_score=parsed.qa_score,
+                qa_issues_json=json.dumps([i.to_dict() for i in parsed.qa_issues]),
+                pitch_contour_hash=parsed.pitch_contour_hash,
+                storage_key=storage_key,
+            )
+            session.add(new_ed)
+            await session.commit()
+            session.expire_all()
+            reloaded_work = (
+                await session.execute(select(WorkRow).where(WorkRow.id == work_id_str))
+            ).scalar_one()
+            reloaded_ed = (
+                await session.execute(select(EditionRow).where(EditionRow.id == new_edition_id))
+            ).scalar_one()
+    except Exception:
+        await asyncio.to_thread(storage.delete_key, storage_key)
+        raise
+
+    return {
+        "work": serialize_work(reloaded_work),
+        "edition": serialize_edition(reloaded_ed),
+        "appliedChanges": applied_changes,
+        "quality": quality,
+    }
+
+
+@app.post("/api/sheets/draft-from-audio")
+async def draft_sheet_from_audio(
+    file: UploadFile | None = File(default=None),
+    title: str = Form(""),
+    composer: str = Form(""),
+    genreProfile: str = Form("pop_acg"),
+    timeSignatureHint: str = Form(""),
+    demoSource: str = Form(""),
+):
+    """Transcribe solo piano audio/MIDI directly into a playable grand-staff MusicXML edition + fidelity report."""
+    from services.mir_worker.audio_drafter import draft_score_from_audio
+    from services.mir_worker.sample_scores import (
+        build_ghibli_summer_reverie_musicxml,
+        build_ghibli_waltz_study_musicxml,
+        build_lyric_etude_musicxml,
+    )
+
+    raw_bytes: bytes | None = None
+    filename = "piano_audio.wav"
+    if file is not None and (file.filename or ""):
+        raw_bytes = await _read_bounded_upload(file, MAX_AUDIO_UPLOAD_BYTES)
+        filename = file.filename or "piano_audio.wav"
+        _validate_audio_or_midi_upload(filename, raw_bytes)
+
+    if raw_bytes is None and not demoSource:
+        raise HTTPException(
+            status_code=400,
+            detail="Upload a solo piano WAV/audio/MIDI file or specify demoSource.",
+        )
+
+    def _run_draft():
+        audio_bytes = raw_bytes
+        eff_filename = filename
+        eff_title = title.strip()
+        eff_ts = timeSignatureHint.strip() or None
+
+        if audio_bytes is None:
+            demo_map = {
+                "ghibli_waltz": (
+                    build_ghibli_waltz_study_musicxml,
+                    "Drafted Windmill Waltz (From Audio)",
+                    "3/4",
+                ),
+                "ghibli_reverie": (
+                    build_ghibli_summer_reverie_musicxml,
+                    "Drafted Summer Reverie (From Audio)",
+                    "4/4",
+                ),
+                "lyric_etude": (
+                    build_lyric_etude_musicxml,
+                    "Drafted Lyric Etude (From Audio)",
+                    "4/4",
+                ),
+            }
+            builder, default_title, default_ts = demo_map.get(
+                demoSource, demo_map["ghibli_waltz"]
+            )
+            src_parsed = parse_score_bytes(builder(), "demo.musicxml")
+            audio_bytes, _, _ = _synthesize_clean_reference_for_score(src_parsed)
+            eff_filename = f"{demoSource or 'ghibli_waltz'}.wav"
+            eff_title = eff_title or default_title
+            eff_ts = eff_ts or default_ts
+
+        draft = draft_score_from_audio(
+            audio_bytes,
+            eff_filename,
+            title=eff_title,
+            composer=composer.strip(),
+            time_signature_hint=eff_ts,
+        )
+        parsed = parse_score_bytes(draft.musicxml_bytes, f"{eff_title or eff_filename}.musicxml")
+        return draft, parsed, audio_bytes, eff_filename
+
+    try:
+        draft, parsed, src_audio_bytes, eff_filename = await asyncio.to_thread(_run_draft)
+    except _DECODE_ERRORS as exc:
+        raise HTTPException(
+            status_code=422, detail=f"Could not transcribe uploaded audio/MIDI: {exc}"
+        ) from exc
+
+    work_id = f"work-{uuid.uuid4().hex[:10]}"
+    edition_id = f"ed-{uuid.uuid4().hex[:10]}"
+    xml_key = f"sheets/{work_id}/{edition_id}/canonical.musicxml"
+    ext = Path(eff_filename.lower()).suffix.lstrip(".")
+    src_ext = ext if ext in ALLOWED_AUDIO_MIDI_EXTS else "wav"
+    src_key = f"sheets/{work_id}/{edition_id}/source.{src_ext}"
+    src_mime = AUDIO_MIME_BY_EXT.get(
+        src_ext, "audio/midi" if src_ext in ("mid", "midi") else "audio/wav"
+    )
+
+    written_keys: list[str] = []
+    try:
+        await asyncio.to_thread(
+            storage.put_bytes,
+            xml_key,
+            draft.musicxml_bytes,
+            "application/vnd.recordare.musicxml+xml",
+        )
+        written_keys.append(xml_key)
+        await asyncio.to_thread(storage.put_bytes, src_key, src_audio_bytes, src_mime)
+        written_keys.append(src_key)
+
+        factory = get_session_factory()
+        async with factory() as session:
+            work = WorkRow(
+                id=work_id,
+                title=title.strip() or parsed.title,
+                composer=composer.strip() or parsed.composer,
+                genre_profile=(
+                    genreProfile
+                    if genreProfile in ("classical", "pop_acg", "jazz", "contemporary")
+                    else "pop_acg"
+                ),
+                difficulty="Audio Draft",
+            )
+            session.add(work)
+
+            edition = EditionRow(
+                id=edition_id,
+                work_id=work_id,
+                label="Audio-to-Score Clean Draft",
+                source_type="audio_draft",
+                measure_count=parsed.measure_count,
+                key_signature=parsed.key_signature,
+                time_signature=parsed.time_signature,
+                tempo_bpm=parsed.tempo_bpm,
+                has_dynamics=len(parsed.dynamics) > 0,
+                has_pedal_markings=len(parsed.pedal_marks) > 0,
+                qa_score=parsed.qa_score,
+                qa_issues_json=json.dumps([i.to_dict() for i in parsed.qa_issues]),
+                pitch_contour_hash=parsed.pitch_contour_hash,
+                storage_key=xml_key,
+                source_storage_key=src_key,
+            )
+            session.add(edition)
+            await session.commit()
+            session.expire_all()
+            reloaded_work = (
+                await session.execute(select(WorkRow).where(WorkRow.id == work_id))
+            ).scalar_one()
+            reloaded_ed = (
+                await session.execute(select(EditionRow).where(EditionRow.id == edition_id))
+            ).scalar_one()
+    except Exception:
+        for k in written_keys:
+            await asyncio.to_thread(storage.delete_key, k)
+        raise
+
+    return {
+        "work": serialize_work(reloaded_work),
+        "edition": serialize_edition(reloaded_ed),
+        "draft": {
+            "estimatedBpm": draft.estimated_bpm,
+            "estimatedKey": draft.estimated_key,
+            "estimatedTimeSignature": draft.estimated_time_signature,
+            "notesDrafted": draft.notes_drafted,
+            "measuresDrafted": draft.measures_drafted,
+            "diagnostics": draft.diagnostics,
+            "quality": draft.quality_report,
+        },
+    }
+
+
+@app.get("/api/catalog/search")
+async def catalog_search(q: str = "", genre: str = ""):
+    from services.mir_worker.catalog import search_open_catalog
+
+    return {"items": search_open_catalog(query=q, genre=genre)}
+
+
+class CatalogImportRequest(BaseModel):
+    catalogId: str
+
+
+@app.post("/api/catalog/import")
+async def catalog_import(req: CatalogImportRequest):
+    from services.mir_worker.catalog import get_catalog_entry
+    from services.mir_worker.score_refiner import judge_sheet_quality
+
+    entry = get_catalog_entry(req.catalogId)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Catalog entry not found")
+
+    def _build_and_parse():
+        xml_bytes = entry.builder()
+        parsed = parse_score_bytes(xml_bytes, f"{entry.title}.musicxml")
+        quality = judge_sheet_quality(parsed)
+        return xml_bytes, parsed, quality
+
+    xml_bytes, parsed, quality = await asyncio.to_thread(_build_and_parse)
+
+    factory = get_session_factory()
+    async with factory() as session:
+        # Idempotent check: avoid duplicating an identical catalog edition already in the library
+        existing_work = (
+            await session.execute(
+                select(WorkRow)
+                .where(WorkRow.title == entry.title, WorkRow.composer == entry.composer)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if existing_work is not None:
+            existing_ed = next(
+                (
+                    ed
+                    for ed in existing_work.editions
+                    if ed.label == entry.edition_label
+                    or ed.pitch_contour_hash == parsed.pitch_contour_hash
+                ),
+                existing_work.editions[0] if existing_work.editions else None,
+            )
+            if existing_ed is not None:
+                return {
+                    "work": serialize_work(existing_work),
+                    "edition": serialize_edition(existing_ed),
+                    "quality": quality,
+                    "alreadyImported": True,
+                }
+
+    work_id = f"work-{uuid.uuid4().hex[:10]}"
+    edition_id = f"ed-{uuid.uuid4().hex[:10]}"
+    xml_key = f"sheets/{work_id}/{edition_id}/canonical.musicxml"
+
+    await asyncio.to_thread(
+        storage.put_bytes,
+        xml_key,
+        xml_bytes,
+        "application/vnd.recordare.musicxml+xml",
+    )
+
+    try:
+        async with factory() as session:
+            work = WorkRow(
+                id=work_id,
+                title=entry.title,
+                composer=entry.composer,
+                genre_profile=entry.genre_profile,
+                difficulty=entry.difficulty,
+            )
+            session.add(work)
+
+            edition = EditionRow(
+                id=edition_id,
+                work_id=work_id,
+                label=entry.edition_label,
+                source_type="catalog",
+                measure_count=parsed.measure_count,
+                key_signature=parsed.key_signature,
+                time_signature=parsed.time_signature,
+                tempo_bpm=parsed.tempo_bpm,
+                has_dynamics=len(parsed.dynamics) > 0,
+                has_pedal_markings=len(parsed.pedal_marks) > 0,
+                qa_score=parsed.qa_score,
+                qa_issues_json=json.dumps([i.to_dict() for i in parsed.qa_issues]),
+                pitch_contour_hash=parsed.pitch_contour_hash,
+                storage_key=xml_key,
+            )
+            session.add(edition)
+            await session.commit()
+            session.expire_all()
+            reloaded_work = (
+                await session.execute(select(WorkRow).where(WorkRow.id == work_id))
+            ).scalar_one()
+            reloaded_ed = (
+                await session.execute(select(EditionRow).where(EditionRow.id == edition_id))
+            ).scalar_one()
+    except Exception:
+        await asyncio.to_thread(storage.delete_key, xml_key)
+        raise
+
+    return {
+        "work": serialize_work(reloaded_work),
+        "edition": serialize_edition(reloaded_ed),
+        "quality": quality,
+        "alreadyImported": False,
+    }
+
+

@@ -233,6 +233,7 @@ textarea:focus-visible {
   font-size: 13px;
   font-weight: 500;
   white-space: nowrap;
+  text-decoration: none;
   transition: background 130ms ease, border-color 130ms ease, transform 80ms ease;
 }
 
@@ -1024,8 +1025,12 @@ textarea:focus-visible {
 .alert-banner {
   padding: 10px 14px;
   border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
   font-size: 13px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -1033,11 +1038,13 @@ textarea:focus-visible {
 
 .alert-banner.error {
   background: var(--tone-bad-bg);
+  border-color: transparent;
   color: var(--tone-bad);
 }
 
 .alert-banner.info {
   background: var(--accent-brass-soft);
+  border-color: transparent;
   color: var(--accent-brass);
 }
 
@@ -1234,3 +1241,281 @@ textarea:focus-visible {
     grid-template-columns: 1fr;
   }
 }
+
+/* Phase 3: Sheet Music Studio, Quality Judge & A/B Reference Audio */
+.studio-subtabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  width: fit-content;
+  max-width: 100%;
+}
+
+.studio-subtab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 13px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.studio-subtab-btn:hover {
+  color: var(--ink-primary);
+}
+
+.studio-subtab-btn.active {
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  border-color: var(--border-hairline);
+  box-shadow: var(--shadow-subtle);
+}
+
+.quality-report-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.quality-report-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.quality-score-badge {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.quality-score-badge.tone-good {
+  background: var(--tone-good-bg);
+  color: var(--tone-good);
+}
+
+.quality-score-badge.tone-warn {
+  background: var(--tone-warn-bg);
+  color: var(--tone-warn);
+}
+
+.quality-score-badge.tone-bad {
+  background: var(--tone-bad-bg);
+  color: var(--tone-bad);
+}
+
+.quality-axes-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 18px;
+}
+
+.quality-axis-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.quality-axis-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+.meter-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ink-muted);
+  transition: width 240ms ease;
+}
+
+.meter-fill.tone-good {
+  background: var(--tone-good);
+}
+
+.meter-fill.tone-warn {
+  background: var(--tone-warn);
+}
+
+.meter-fill.tone-bad {
+  background: var(--tone-bad);
+}
+
+.fidelity-stat-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+}
+
+.fidelity-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.fidelity-stat strong {
+  font-size: 15px;
+  color: var(--ink-primary);
+}
+
+.quality-notes-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.editorial-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 13px;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+
+.overlay-review-group {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  overflow: hidden;
+}
+
+.overlay-review-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  font-size: 13px;
+}
+
+.overlay-review-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.overlay-review-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.overlay-review-item:last-child {
+  border-bottom: none;
+}
+
+.overlay-review-item.status-accepted {
+  background: var(--tone-good-bg);
+}
+
+.overlay-review-item.status-rejected {
+  opacity: 0.55;
+}
+
+.apply-refinements-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--ink-secondary);
+  padding-bottom: 8px;
+  cursor: pointer;
+}
+
+.draft-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ab-audio-toggle {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  gap: 2px;
+}
+
+.ab-audio-btn {
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink-secondary);
+  padding: 4px 9px;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.ab-audio-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ab-audio-btn.active {
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  box-shadow: var(--shadow-subtle);
+}
+
+@media (max-width: 900px) {
+  .quality-axes-grid,
+  .quality-notes-grid,
+  .draft-form-grid {
+    grid-template-columns: 1fr;
+  }
+  .quality-report-head {
+    flex-direction: column;
+  }
+  .overlay-review-item {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
+

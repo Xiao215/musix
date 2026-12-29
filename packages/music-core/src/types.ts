@@ -238,3 +238,46 @@ export interface PracticeSessionSummary {
   createdAt: string;
   report?: AnalysisReport;
 }
+
+export interface SheetQualityReport {
+  overallScore: number;
+  tier: string;
+  verdict: string;
+  axes: {
+    engravingCleanliness: number;
+    expressiveDetail: number;
+    playability: number;
+    audioFidelity: number | null;
+  };
+  fidelityDetails: {
+    pitchMatchPct: number;
+    completenessPct: number;
+    dynamicMatchPct: number;
+    pedalMatchPct: number;
+    matchedNotes: number;
+    wrongNotes: number;
+    missedNotes: number;
+    extraNotes: number;
+    alignedMeasures: [number, number];
+    referenceDurationSec: number;
+  } | null;
+  strengths: string[];
+  recommendations: string[];
+}
+
+export interface OpenCatalogItem {
+  id: string;
+  title: string;
+  composer: string;
+  source: string;
+  license: string;
+  genreProfile: GenreProfile;
+  difficulty: string;
+  keySignature: string;
+  timeSignature: string;
+  tempoBpm: number;
+  tags: string[];
+  description: string;
+  editionLabel: string;
+}
+

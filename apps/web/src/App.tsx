@@ -20,7 +20,6 @@ import {
 import {
   DEFAULT_APP_SETTINGS,
   GENRE_PROFILES,
-  genreProfileLabel,
   getProviderPreset,
   inputSourceLabel,
   requestByokCoachingWithStatus,
@@ -43,6 +42,7 @@ import {
   fetchPracticeTrends,
   fetchSettings,
   fetchWorks,
+  getEditionReferenceAudioUrl,
   patchOverlay,
   runDemoPracticeTake,
   saveSettings,
@@ -55,6 +55,7 @@ import { ProgressTrendChart } from "./components/ProgressTrendChart";
 import { ScoreViewer } from "./components/ScoreViewer";
 import { SectionDrillBar } from "./components/SectionDrillBar";
 import { SettingsModal } from "./components/SettingsModal";
+import { SheetStudioView } from "./components/SheetStudioView";
 import { UploadSheetModal } from "./components/UploadSheetModal";
 import { usePracticeCapture } from "./hooks/usePracticeCapture";
 
@@ -101,8 +102,9 @@ export function App() {
     "expressive" | "flat_dynamics" | "blurred_pedal" | "wrong_notes"
   >("expressive");
 
-  // Audio playback state
+  // Audio playback state (A/B: User Take vs Clean Studio Reference)
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [audioSourceMode, setAudioSourceMode] = useState<"take" | "reference">("take");
   const [isPlaying, setIsPlaying] = useState(false);
   const [playTime, setPlayTime] = useState(0);
   const [audioDuration, setAudioDuration] = useState(0);
@@ -203,11 +205,20 @@ export function App() {
     };
   }, [activeEditionIdForFetch]);
 
+  const pendingSeekRef = useRef<{ timeSec: number; autoPlay: boolean } | null>(null);
+
+  useEffect(() => {
+    if (view !== "studio") {
+      setIsPlaying(false);
+      setPlayTime(0);
+    }
+  }, [view]);
+
   useEffect(() => {
     if (audioRef.current) {
       audioRef.current.playbackRate = playbackRate;
     }
-  }, [playbackRate]);
+  }, [playbackRate, audioSourceMode, activeEditionIdForFetch, activeSession?.audioUrl]);
 
   const syncLoopFromSession = (session: PracticeSessionSummary | null) => {
     setLoopEnabled(false);
@@ -355,6 +366,7 @@ export function App() {
 
   const recordCompletedSession = (session: PracticeSessionSummary) => {
     setActiveSession(session);
+    setAudioSourceMode("take");
     setSessions((prev) => [session, ...prev.filter((s) => s.id !== session.id)]);
     setSelectedMeasure(null);
     setCoachingError(null);
@@ -464,8 +476,14 @@ export function App() {
   const handleJumpToMeasure = (measure: number, startSec?: number) => {
     setSelectedMeasure((prev) => (prev === measure && startSec === undefined ? null : measure));
     if (typeof startSec === "number" && audioRef.current) {
-      audioRef.current.currentTime = Math.max(0, startSec);
-      setPlayTime(startSec);
+      const targetSec = Math.max(0, startSec);
+      if (audioSourceMode === "reference" && activeSession?.audioUrl) {
+        pendingSeekRef.current = { timeSec: targetSec, autoPlay: true };
+        setAudioSourceMode("take");
+        return;
+      }
+      audioRef.current.currentTime = targetSec;
+      setPlayTime(targetSec);
       void audioRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
     }
   };
@@ -474,6 +492,7 @@ export function App() {
     const el = audioRef.current;
     if (!el) return;
     if (el.paused) {
+      el.playbackRate = playbackRate;
       void el.play().then(() => setIsPlaying(true)).catch(() => {});
     } else {
       el.pause();
@@ -534,6 +553,7 @@ export function App() {
             <button
               type="button"
               className={`nav-seg-btn ${view === "studio" ? "active" : ""}`}
+              aria-current={view === "studio" ? "page" : undefined}
               onClick={() => setView("studio")}
             >
               <AudioWaveform size={14} />
@@ -542,6 +562,7 @@ export function App() {
             <button
               type="button"
               className={`nav-seg-btn ${view === "library" ? "active" : ""}`}
+              aria-current={view === "library" ? "page" : undefined}
               onClick={() => setView("library")}
             >
               <BookOpen size={14} />
@@ -550,6 +571,7 @@ export function App() {
             <button
               type="button"
               className={`nav-seg-btn ${view === "progress" ? "active" : ""}`}
+              aria-current={view === "progress" ? "page" : undefined}
               onClick={() => setView("progress")}
             >
               <TrendingUp size={14} />
@@ -877,9 +899,18 @@ export function App() {
                     if (enabled && currentReport && audioRef.current) {
                       const startBar = currentReport.measureBreakdown.find((m) => m.measure === startM);
                       if (startBar) {
+                        if (audioSourceMode === "reference" && activeSession?.audioUrl) {
+                          pendingSeekRef.current = {
+                            timeSec: startBar.startSec,
+                            autoPlay: Boolean(autoPlay),
+                          };
+                          setAudioSourceMode("take");
+                          return;
+                        }
                         audioRef.current.currentTime = startBar.startSec;
                         setPlayTime(startBar.startSec);
                         if (autoPlay) {
+                          audioRef.current.playbackRate = playbackRate;
                           void audioRef.current
                             .play()
                             .then(() => setIsPlaying(true))
@@ -890,16 +921,20 @@ export function App() {
                   }}
                 />
 
-                {/* Audio Playback Transport */}
-                {activeSession?.audioUrl && (
+                {/* Audio Playback Transport (A/B: User Take vs Clean Reference Audio) */}
+                {(activeSession?.audioUrl || activeEdition) && (
                   <div className="transport-bar">
                     <audio
                       ref={audioRef}
-                      src={activeSession.audioUrl}
+                      src={
+                        audioSourceMode === "take" && activeSession?.audioUrl
+                          ? activeSession.audioUrl
+                          : getEditionReferenceAudioUrl(activeEdition.id)
+                      }
                       onTimeUpdate={(e) => {
                         const cur = e.currentTarget.currentTime;
                         setPlayTime(cur);
-                        if (loopEnabled && currentReport) {
+                        if (audioSourceMode === "take" && loopEnabled && currentReport) {
                           const startBar = currentReport.measureBreakdown.find(
                             (m) => m.measure === loopStartMeasure
                           );
@@ -912,9 +947,22 @@ export function App() {
                           }
                         }
                       }}
-                      onLoadedMetadata={(e) => setAudioDuration(e.currentTarget.duration || 0)}
+                      onLoadedMetadata={(e) => {
+                        const el = e.currentTarget;
+                        el.playbackRate = playbackRate;
+                        setAudioDuration(el.duration || 0);
+                        if (pendingSeekRef.current) {
+                          const { timeSec, autoPlay } = pendingSeekRef.current;
+                          pendingSeekRef.current = null;
+                          el.currentTime = Math.min(Math.max(0, timeSec), el.duration || timeSec);
+                          setPlayTime(el.currentTime);
+                          if (autoPlay) {
+                            void el.play().then(() => setIsPlaying(true)).catch(() => {});
+                          }
+                        }
+                      }}
                       onEnded={(e) => {
-                        if (loopEnabled && currentReport) {
+                        if (audioSourceMode === "take" && loopEnabled && currentReport) {
                           const startBar = currentReport.measureBreakdown.find(
                             (m) => m.measure === loopStartMeasure
                           );
@@ -937,22 +985,67 @@ export function App() {
                       onClick={handleTogglePlayback}
                     >
                       {isPlaying ? <Pause size={14} /> : <Play size={14} />}
-                      {isPlaying ? "Pause" : "Replay Take"}
+                      {isPlaying
+                        ? "Pause"
+                        : audioSourceMode === "take" && activeSession?.audioUrl
+                        ? "Replay Take"
+                        : "Play Reference"}
                     </button>
+
+                    <div className="ab-audio-toggle" role="group" aria-label="A/B audio source">
+                      <button
+                        type="button"
+                        aria-pressed={audioSourceMode === "take" && Boolean(activeSession?.audioUrl)}
+                        className={`ab-audio-btn ${
+                          audioSourceMode === "take" && activeSession?.audioUrl ? "active" : ""
+                        }`}
+                        disabled={!activeSession?.audioUrl}
+                        onClick={() => {
+                          setAudioSourceMode("take");
+                          resetAudioTransport();
+                        }}
+                      >
+                        A · My Take
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={audioSourceMode === "reference" || !activeSession?.audioUrl}
+                        className={`ab-audio-btn ${
+                          audioSourceMode === "reference" || !activeSession?.audioUrl ? "active" : ""
+                        }`}
+                        onClick={() => {
+                          setAudioSourceMode("reference");
+                          resetAudioTransport();
+                        }}
+                      >
+                        B · Reference
+                      </button>
+                    </div>
 
                     <span className="mono" style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
                       {formatClock(playTime)} /{" "}
-                      {formatClock(audioDuration || activeSession.durationSec)}
+                      {formatClock(
+                        audioDuration ||
+                          (audioSourceMode === "take" && activeSession
+                            ? activeSession.durationSec
+                            : 0)
+                      )}
                     </span>
 
                     <input
                       type="range"
                       className="transport-scrubber"
                       min={0}
-                      max={Math.max(0.1, audioDuration || activeSession.durationSec)}
+                      max={Math.max(
+                        0.1,
+                        audioDuration ||
+                          (audioSourceMode === "take" && activeSession
+                            ? activeSession.durationSec
+                            : 1)
+                      )}
                       step={0.05}
                       value={playTime}
-                      aria-label="Seek practice recording"
+                      aria-label="Seek audio playback"
                       onChange={(e) => {
                         const t = Number(e.target.value);
                         setPlayTime(t);
@@ -1007,103 +1100,39 @@ export function App() {
         </main>
       )}
 
-      {/* VIEW 2: SHEET LIBRARY */}
+      {/* VIEW 2: SHEET STUDIO (Library, Audio Refinement & Quality Judge, Audio-to-Sheet, Open Catalog) */}
       {view === "library" && (
-        <main className="page-container">
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              alignItems: "flex-end",
-              justifyContent: "space-between",
-              gap: 16,
-            }}
-          >
-            <div>
-              <h2 className="page-title">Sheet Music Library</h2>
-              <p style={{ margin: "4px 0 0", color: "var(--ink-secondary)" }}>
-                Canonical MusicXML editions grouped into Work trees, verified with static
-                music-theory QA and Hybrid OMR re-engraving.
-              </p>
-            </div>
-            <button type="button" className="btn btn-primary" onClick={() => setUploadOpen(true)}>
-              <Plus size={14} />
-              Import / Scan Sheet
-            </button>
-          </div>
-
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))",
-              gap: 14,
-            }}
-          >
-            {works.map((w) => (
-              <div
-                key={w.id}
-                className="surface-panel"
-                style={{ display: "flex", flexDirection: "column", gap: 12 }}
-              >
-                <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontFamily: "var(--font-serif)", fontSize: 24, lineHeight: 1.15 }}>
-                      {w.title}
-                    </div>
-                    <div style={{ fontSize: 13, color: "var(--ink-secondary)", marginTop: 4 }}>
-                      {w.composer} ·{" "}
-                      <span className="badge">{genreProfileLabel(w.genreProfile)}</span>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-icon"
-                    aria-label={`Delete ${w.title}`}
-                    title="Delete work"
-                    onClick={() => void handleDeleteWork(w.id, w.title)}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
-
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  {w.editions.map((ed) => (
-                    <div
-                      key={ed.id}
-                      style={{
-                        padding: "9px 11px",
-                        borderRadius: "var(--radius-sm)",
-                        background: "var(--bg-canvas)",
-                        border: "1px solid var(--border-hairline)",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                      }}
-                    >
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 13, fontWeight: 600 }}>{ed.label}</div>
-                        <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                          {ed.measureCount}m · {ed.keySignature} · QA {Math.round(ed.qaScore)}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => {
-                          handleSelectWork(w, ed.id);
-                          setView("studio");
-                        }}
-                      >
-                        Practice
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-        </main>
+        <SheetStudioView
+          works={works}
+          activeEditionId={activeEdition?.id ?? ""}
+          onOpenUpload={() => setUploadOpen(true)}
+          onPracticeEdition={(work, editionId) => {
+            handleSelectWork(work, editionId);
+            setView("studio");
+          }}
+          onDeleteWork={(workId, title) => void handleDeleteWork(workId, title)}
+          onRefreshWorks={async (nextWorkId, nextEdId) => {
+            const refreshed = await fetchWorks();
+            setWorks(refreshed);
+            if (nextWorkId) {
+              const found = refreshed.find((w) => w.id === nextWorkId);
+              if (found) {
+                const resolvedEdId = nextEdId || found.editions[0]?.id || "";
+                setSelectedWorkId(found.id);
+                setGenreOverride(found.genreProfile);
+                setSelectedEditionId(resolvedEdId);
+                setSelectedMeasure(null);
+                setCoachingError(null);
+                resetAudioTransport();
+                const matchingSession =
+                  sessions.find((s) => s.editionId === resolvedEdId) ?? null;
+                setActiveSession(matchingSession);
+                syncLoopFromSession(matchingSession);
+              }
+            }
+          }}
+          onOverlayItemStatus={handleOverlayItemStatus}
+        />
       )}
 
       {/* VIEW 3: PRACTICE PROGRESS */}

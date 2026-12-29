@@ -228,6 +228,203 @@ def build_pop_acg_ballad_musicxml() -> bytes:
     return _stream_to_musicxml_bytes(sc)
 
 
+def build_ghibli_waltz_study_musicxml() -> bytes:
+    """8-bar original 3/4 nostalgic waltz in D minor (Ghibli film-score idiom) with lush rubato dynamics & Ped."""
+    sc = stream.Score()
+    sc.metadata = metadata.Metadata()
+    sc.metadata.title = "Windmill Waltz in D Minor (Ghibli-Idiom Study)"
+    sc.metadata.composer = "Musix Anime & Film Piano Atelier"
+
+    rh = stream.Part(id="RH")
+    lh = stream.Part(id="LH")
+    rh.append(clef.TrebleClef())
+    lh.append(clef.BassClef())
+
+    # 3/4 nostalgic anime waltz: Dm | Bbmaj7 | Gm7 | A7 | F | C/E | Dm7 | A7 -> Dm
+    rh_bars = [
+        ([("A4", 1.0), ("D5", 1.0), ("F5", 1.0)], "pp"),
+        ([("E5", 2.0), ("D5", 1.0)], None),
+        ([("G5", 1.0), ("F5", 1.0), ("E5", 1.0)], "mp"),
+        ([("E5", 2.0), ("C#5", 1.0)], None),
+        ([("A5", 1.0), ("G5", 1.0), ("F5", 1.0)], "mf"),
+        ([("E5", 1.0), ("G5", 1.0), ("C6", 1.0)], "f"),
+        ([("A5", 2.0), ("F5", 1.0)], "mp"),
+        ([("E5", 1.0), ("D5", 2.0)], "pp"),
+    ]
+    lh_bars = [
+        (["D3"], ["A3", "F4"], ["A3", "F4"]),
+        (["Bb2"], ["F3", "D4"], ["F3", "D4"]),
+        (["G2"], ["D3", "Bb3"], ["D3", "Bb3"]),
+        (["A2"], ["E3", "C#4"], ["E3", "C#4"]),
+        (["F2"], ["C3", "A3"], ["C3", "A3"]),
+        (["E2"], ["C3", "G3"], ["C3", "G3"]),
+        (["D2"], ["A2", "F3"], ["A2", "F3"]),
+        (["A2"], ["E3", "C#4"], ["D3", "A3"]),
+    ]
+
+    cresc_notes: list[note.Note] = []
+    phrase_notes: list[note.Note] = []
+
+    for idx in range(8):
+        m_rh = stream.Measure(number=idx + 1)
+        m_lh = stream.Measure(number=idx + 1)
+        if idx == 0:
+            m_rh.append(key.Key("d"))
+            m_lh.append(key.Key("d"))
+            m_rh.append(meter.TimeSignature("3/4"))
+            m_lh.append(meter.TimeSignature("3/4"))
+            m_rh.append(tempo.MetronomeMark(number=114))
+
+        notes_spec, dyn_mark = rh_bars[idx]
+        if dyn_mark:
+            m_rh.append(dynamics.Dynamic(dyn_mark))
+        for p_name, dur in notes_spec:
+            n = note.Note(p_name, quarterLength=dur)
+            m_rh.append(n)
+            if idx in (2, 3, 4):
+                cresc_notes.append(n)
+            if idx < 4:
+                phrase_notes.append(n)
+
+        m_lh.append(expressions.TextExpression("Ped."))
+        for ch_pitches in lh_bars[idx]:
+            if len(ch_pitches) == 1:
+                m_lh.append(note.Note(ch_pitches[0], quarterLength=1.0))
+            else:
+                m_lh.append(chord.Chord(ch_pitches, quarterLength=1.0))
+        m_lh.append(expressions.TextExpression("*"))
+
+        rh.append(m_rh)
+        lh.append(m_lh)
+
+    if len(cresc_notes) >= 2:
+        rh.insert(0, dynamics.Crescendo(cresc_notes))
+    if len(phrase_notes) >= 2:
+        rh.insert(0, spanner.Slur(phrase_notes))
+
+    sc.insert(0, rh)
+    sc.insert(0, lh)
+    return _stream_to_musicxml_bytes(sc)
+
+
+def build_ghibli_summer_reverie_musicxml() -> bytes:
+    """8-bar original 4/4 quartal/add9 anime piano ballad in F major with lyrical voicing & pedaling."""
+    sc = stream.Score()
+    sc.metadata = metadata.Metadata()
+    sc.metadata.title = "Summer Cloud Reverie (Quartal Anime Ballad)"
+    sc.metadata.composer = "Musix Anime & Film Piano Atelier"
+
+    rh = stream.Part(id="RH")
+    lh = stream.Part(id="LH")
+    rh.append(clef.TrebleClef())
+    lh.append(clef.BassClef())
+
+    rh_bars = [
+        ([("C5", 1.0), ("G5", 1.0), ("A5", 1.0), ("G5", 1.0)], "p"),
+        ([("E5", 2.0), ("D5", 1.0), ("C5", 1.0)], None),
+        ([("A4", 1.0), ("E5", 1.0), ("F5", 1.0), ("E5", 1.0)], "mp"),
+        ([("D5", 2.0), ("C5", 2.0)], None),
+        ([("G5", 1.0), ("A5", 1.0), ("C6", 1.0), ("A5", 1.0)], "mf"),
+        ([("G5", 2.0), ("F5", 1.0), ("E5", 1.0)], "f"),
+        ([("D5", 1.0), ("F5", 1.0), ("A5", 1.0), ("G5", 1.0)], "mp"),
+        ([("G5", 1.0), ("F5", 3.0)], "pp"),
+    ]
+    lh_arps = [
+        ["F2", "C3", "G3", "A3"],
+        ["E2", "C3", "G3", "C4"],
+        ["D2", "A2", "E3", "F3"],
+        ["Bb2", "F3", "C4", "D4"],
+        ["G2", "D3", "A3", "Bb3"],
+        ["C2", "G2", "D3", "F3"],
+        ["A2", "E3", "G3", "C4"],
+        ["F2", "C3", "G3", "F3"],
+    ]
+
+    for idx in range(8):
+        m_rh = stream.Measure(number=idx + 1)
+        m_lh = stream.Measure(number=idx + 1)
+        if idx == 0:
+            m_rh.append(key.Key("F"))
+            m_lh.append(key.Key("F"))
+            m_rh.append(meter.TimeSignature("4/4"))
+            m_lh.append(meter.TimeSignature("4/4"))
+            m_rh.append(tempo.MetronomeMark(number=82))
+
+        notes_spec, dyn_mark = rh_bars[idx]
+        if dyn_mark:
+            m_rh.append(dynamics.Dynamic(dyn_mark))
+        for p_name, dur in notes_spec:
+            m_rh.append(note.Note(p_name, quarterLength=dur))
+
+        m_lh.append(expressions.TextExpression("Ped."))
+        for p_name in lh_arps[idx]:
+            m_lh.append(note.Note(p_name, quarterLength=1.0))
+        m_lh.append(expressions.TextExpression("*"))
+
+        rh.append(m_rh)
+        lh.append(m_lh)
+
+    sc.insert(0, rh)
+    sc.insert(0, lh)
+    return _stream_to_musicxml_bytes(sc)
+
+
+def build_messy_unannotated_draft_musicxml() -> bytes:
+    """Deliberately bare/typo-ridden edition of Lyric Etude (3 wrong notes, 0 dynamics, 0 pedals) for refinement testing."""
+    sc = stream.Score()
+    sc.metadata = metadata.Metadata()
+    sc.metadata.title = "Lyric Etude (Rough Community Draft)"
+    sc.metadata.composer = "Community Upload — Needs Audio Refinement"
+
+    rh = stream.Part(id="RH")
+    lh = stream.Part(id="LH")
+    rh.append(clef.TrebleClef())
+    lh.append(clef.BassClef())
+
+    # 3 deliberate wrong notes vs clean Lyric Etude:
+    # m.2 beat 2: G#5 instead of G5; m.4 beat 3: C#6 instead of C6; m.6 beat 2: F#5 instead of G5
+    rh_measures = [
+        ["E5", "G5", "C6", "G5"],
+        ["F5", "G#5", "B5", "G5"],
+        ["E5", "A5", "C6", "A5"],
+        ["F5", "A5", "C#6", "A5"],
+        ["D5", "F5", "A5", "F5"],
+        ["D5", "F#5", "B5", "G5"],
+        ["E5", "G5", "B5", "G5"],
+        ["E5", "G5", "C6", "C6"],
+    ]
+    lh_chords = [
+        ["C3", "G3"],
+        ["G2", "F3"],
+        ["A2", "E3"],
+        ["F2", "C3"],
+        ["D3", "A3"],
+        ["G2", "D3"],
+        ["E2", "B2"],
+        ["C3", "G3"],
+    ]
+
+    for idx in range(8):
+        m_rh = stream.Measure(number=idx + 1)
+        m_lh = stream.Measure(number=idx + 1)
+        if idx == 0:
+            m_rh.append(key.Key("C"))
+            m_lh.append(key.Key("C"))
+            m_rh.append(meter.TimeSignature("4/4"))
+            m_lh.append(meter.TimeSignature("4/4"))
+            m_rh.append(tempo.MetronomeMark(number=92))
+        for p_name in rh_measures[idx]:
+            m_rh.append(note.Note(p_name, quarterLength=1.0))
+        m_lh.append(chord.Chord(lh_chords[idx], quarterLength=2.0))
+        m_lh.append(chord.Chord(lh_chords[idx], quarterLength=2.0))
+        rh.append(m_rh)
+        lh.append(m_lh)
+
+    sc.insert(0, rh)
+    sc.insert(0, lh)
+    return _stream_to_musicxml_bytes(sc)
+
+
 CURATED_SEED_WORKS = [
     {
         "title": "Lyric Etude in C Major",
@@ -236,6 +433,14 @@ CURATED_SEED_WORKS = [
         "difficulty": "Intermediate",
         "edition_label": "Urtext Annotated Edition",
         "builder": build_lyric_etude_musicxml,
+    },
+    {
+        "title": "Windmill Waltz in D Minor (Ghibli-Idiom Study)",
+        "composer": "Musix Anime & Film Piano Atelier",
+        "genre_profile": "pop_acg",
+        "difficulty": "Intermediate",
+        "edition_label": "Expressive Rubato Edition",
+        "builder": build_ghibli_waltz_study_musicxml,
     },
     {
         "title": "Nocturne Study in A Minor",
@@ -254,3 +459,4 @@ CURATED_SEED_WORKS = [
         "builder": build_pop_acg_ballad_musicxml,
     },
 ]
+

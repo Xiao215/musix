@@ -243,3 +243,150 @@ export async function fetchPracticeTrends(editionId?: string): Promise<TrendsRes
   const qs = editionId ? `?editionId=${encodeURIComponent(editionId)}` : "";
   return parseJsonOrThrow<TrendsResponse>(await fetch(`/api/practice/trends${qs}`));
 }
+
+export function getEditionReferenceAudioUrl(editionId: string): string {
+  return `/api/editions/${encodeURIComponent(editionId)}/reference-audio`;
+}
+
+export function getEditionMusicXmlDownloadUrl(editionId: string): string {
+  return `/api/editions/${encodeURIComponent(editionId)}/musicxml?download=1`;
+}
+
+export async function judgeSheetEdition(
+  editionId: string,
+  referenceFile?: File | null
+): Promise<{ editionId: string; quality: import("@musix/music-core").SheetQualityReport }> {
+  const form = new FormData();
+  if (referenceFile) {
+    form.append("file", referenceFile);
+  }
+  return parseJsonOrThrow(
+    await fetch(`/api/sheets/${encodeURIComponent(editionId)}/judge`, {
+      method: "POST",
+      body: form,
+    })
+  );
+}
+
+export interface RefineSheetResponse {
+  edition: WorkWithEditions["editions"][number];
+  quality: import("@musix/music-core").SheetQualityReport;
+  summary: {
+    scoreDiffs: number;
+    aiPedals: number;
+    referenceDynamics: number;
+    referenceTempo: number;
+    alignedMeasures: [number, number];
+  };
+}
+
+export async function refineSheetFromAudio(params: {
+  editionId: string;
+  file?: File | null;
+  demoReference?: boolean;
+}): Promise<RefineSheetResponse> {
+  const form = new FormData();
+  if (params.file) {
+    form.append("file", params.file);
+  }
+  if (params.demoReference) {
+    form.append("demoReference", "true");
+  }
+  return parseJsonOrThrow<RefineSheetResponse>(
+    await fetch(`/api/sheets/${encodeURIComponent(params.editionId)}/refine-from-audio`, {
+      method: "POST",
+      body: form,
+    })
+  );
+}
+
+export async function applySheetRefinements(
+  editionId: string,
+  payload: {
+    editionLabel: string;
+    acceptAllProposed: boolean;
+    includeDynamics: boolean;
+    includePedals: boolean;
+    includeTempos?: boolean;
+  }
+): Promise<{
+  work: WorkWithEditions;
+  edition: WorkWithEditions["editions"][number];
+  appliedChanges: number;
+  quality: import("@musix/music-core").SheetQualityReport;
+}> {
+  return parseJsonOrThrow(
+    await fetch(`/api/sheets/${encodeURIComponent(editionId)}/apply-refinements`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+  );
+}
+
+export interface AudioDraftResponse {
+  work: WorkWithEditions;
+  edition: WorkWithEditions["editions"][number];
+  draft: {
+    estimatedBpm: number;
+    estimatedKey: string;
+    estimatedTimeSignature: string;
+    notesDrafted: number;
+    measuresDrafted: number;
+    diagnostics: string[];
+    quality: import("@musix/music-core").SheetQualityReport;
+  };
+}
+
+export async function draftSheetFromAudio(params: {
+  file?: File | null;
+  title?: string;
+  composer?: string;
+  genreProfile?: string;
+  timeSignatureHint?: string;
+  demoSource?: "ghibli_waltz" | "ghibli_reverie" | "lyric_etude";
+}): Promise<AudioDraftResponse> {
+  const form = new FormData();
+  if (params.file) form.append("file", params.file);
+  if (params.title) form.append("title", params.title);
+  if (params.composer) form.append("composer", params.composer);
+  if (params.genreProfile) form.append("genreProfile", params.genreProfile);
+  if (params.timeSignatureHint) form.append("timeSignatureHint", params.timeSignatureHint);
+  if (params.demoSource) form.append("demoSource", params.demoSource);
+  return parseJsonOrThrow<AudioDraftResponse>(
+    await fetch("/api/sheets/draft-from-audio", {
+      method: "POST",
+      body: form,
+    })
+  );
+}
+
+export async function searchOpenCatalog(
+  query = "",
+  genre = ""
+): Promise<import("@musix/music-core").OpenCatalogItem[]> {
+  const qs = new URLSearchParams();
+  if (query.trim()) qs.set("q", query.trim());
+  if (genre && genre !== "all") qs.set("genre", genre);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const data = await parseJsonOrThrow<{ items: import("@musix/music-core").OpenCatalogItem[] }>(
+    await fetch(`/api/catalog/search${suffix}`)
+  );
+  return data.items;
+}
+
+export async function importCatalogEntry(catalogId: string): Promise<{
+  work: WorkWithEditions;
+  edition: WorkWithEditions["editions"][number];
+  quality: import("@musix/music-core").SheetQualityReport;
+  alreadyImported?: boolean;
+}> {
+  return parseJsonOrThrow(
+    await fetch("/api/catalog/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ catalogId }),
+    })
+  );
+}
+
