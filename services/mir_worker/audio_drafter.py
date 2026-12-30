@@ -440,11 +440,14 @@ def _split_hands_continuity(
 
         # Gentle relaxation of anchors toward nominal keyboard centers so idle hands don't stay stuck
         lh_anchor = 0.94 * lh_anchor + 0.06 * (64.0 if not has_active_bass and lo_m >= 60 else 54.0)
-        rh_anchor = 0.94 * rh_anchor + 0.06 * 72.0
+        if onset - last_rh_onset >= 2.0:
+            rh_anchor = 0.80 * rh_anchor + 0.20 * 68.0
+        else:
+            rh_anchor = 0.94 * rh_anchor + 0.06 * 72.0
 
         # A span <= 12 semitones (up to one octave) is comfortably playable by ONE hand unless:
         # 1) wide split between bass & treble, OR
-        # 2) high-register two-hand texture (e.g. music-box / treble-clef LH melody under a RH ostinato
+        # 2) high-register two-hand texture (e.g. music-box / treble-clef LH accompaniment under a RH melody
         #    where the lower note + surrounding RH figure exceeds a playable hand span while LH has no bass).
         upper_continues_rh = (
             onset - last_rh_onset <= 1.5
@@ -455,17 +458,25 @@ def _split_hands_continuity(
             not has_active_bass
             and len(group) >= 2
             and lo_m >= 58
-            and hi_m >= 72
             and (
-                (max_gap >= 6 and (local_hi - lo_m) >= 11)
-                or (max_gap >= 5 and upper_continues_rh and (local_hi - lo_m) >= 8)
-                or (len(group) >= 3 and span >= 10 and max_gap >= 5 and hi_m >= 84)
+                (hi_m >= 72 and max_gap >= 6 and (local_hi - lo_m) >= 11)
+                or (hi_m >= 72 and max_gap >= 5 and upper_continues_rh and (local_hi - lo_m) >= 8)
+                or (len(group) >= 3 and span >= 10 and max_gap >= 5 and (hi_m >= 84 or (hi_m >= 79 and (local_hi - lo_m) >= 14)))
+                or (hi_m >= 67 and max_gap >= 7)
             )
+        )
+        mid_register_bass_melody = (
+            len(group) >= 3
+            and lo_m < 58
+            and hi_m >= 65
+            and max_gap >= 7
+            and (upper_continues_rh or span >= 10)
         )
         needs_two_hands = (
             span > 12
             or (len(group) >= 3 and max_gap >= 9 and hi_m >= 67 and lo_m < 58)
             or high_register_two_hand
+            or mid_register_bass_melody
         )
 
         if not needs_two_hands:
@@ -476,6 +487,9 @@ def _split_hands_continuity(
                 to_rh = False
             elif lo_m >= 74:
                 # Strictly above D5 -> always right hand
+                to_rh = True
+            elif lo_m >= 60 and not has_active_bass and (onset - last_lh_onset) > 3.5:
+                # Solo passage at or above Middle C while LH is idle -> keep intact in RH
                 to_rh = True
             else:
                 # Compare ergonomic proximity to current LH vs RH positions + repeated-chord hand affinity
@@ -508,6 +522,8 @@ def _split_hands_continuity(
             best_cut = 1
             best_score = -1e9
             high_lh_thresh = 78 if not has_active_bass else 72
+            cold_start_high = not has_active_bass and last_lh_onset < 0 and last_rh_onset < 0
+            anchor_w = 0.04 if cold_start_high else 0.24
             for cut in range(1, len(group)):
                 lh_sub = group[:cut]
                 rh_sub = group[cut:]
@@ -521,8 +537,8 @@ def _split_hands_continuity(
                 high_lh_pen = 10.0 if lh_sub[-1][2] > high_lh_thresh else 0.0
                 s_val = (
                     gap * 1.45
-                    - 0.24 * abs(lh_c - lh_anchor)
-                    - 0.24 * abs(rh_c - rh_anchor)
+                    - anchor_w * abs(lh_c - lh_anchor)
+                    - anchor_w * abs(rh_c - rh_anchor)
                     - span_pen
                     - low_rh_pen
                     - high_lh_pen
@@ -625,6 +641,10 @@ def _decompose_clean_durations(
                     next_beat - start, start, 4, True
                 ) + _decompose_clean_durations(end - next_beat, next_beat, 4, True)
         else:
+            # Standard 3+3+2 tresillo / bossa dotted-quarter cell (quarter. + quarter. + quarter: 0..1.5, 1.5..3.0, 3.0..4.0)
+            # is clearer as a single dotted quarter than a tied eighth+quarter (Elaine Gould p. 163).
+            if abs(start - 1.5) < 1e-4 and abs(end - 3.0) < 1e-4:
+                return [1.5]
             allowed_mid_crossing = (
                 (abs(start) < 1e-4 and abs(end - 4.0) < 1e-4)  # whole note 0..4
                 or (abs(start) < 1e-4 and abs(end - 3.0) < 1e-4)  # dotted half 0..3
@@ -1152,10 +1172,13 @@ def _derive_section_tempos(
     if len(bar_bpms) < 12:
         return initial_bpm, tempo_changes
 
-    # Check 4-bar blocks for genuine structural section tempo shifts (>= 18% held across 8 bars).
-    # Avoid emitting spurious metronome markings for normal expressive rubato or coda ritardandos.
+    # Check 4-bar blocks for genuine structural section tempo shifts held across 8 bars.
+    # On short single-movement pieces (< 42 bars), require a stronger shift (>= 26%) so natural
+    # intro rubato doesn't emit distracting mid-page metronome marks.
     cur_bpm = initial_bpm
     block = 4
+    up_thresh = 1.26 if len(bar_bpms) < 42 else 1.18
+    down_thresh = 0.78 if len(bar_bpms) < 42 else 0.84
     for start_bar in range(block, max(block, len(bar_bpms) - block * 2 + 1), block):
         blk_med = float(round(statistics.median(bar_bpms[start_bar : start_bar + block])))
         nxt_med = float(
@@ -1165,7 +1188,7 @@ def _derive_section_tempos(
             continue
         combined_med = float(round(0.5 * (blk_med + nxt_med)))
         ratio = combined_med / max(1.0, cur_bpm)
-        if (1.18 <= ratio <= 1.42) or (0.68 <= ratio <= 0.84):
+        if (up_thresh <= ratio <= 1.42) or (0.68 <= ratio <= down_thresh):
             tempo_changes[start_bar + 1] = float(max(52.0, min(168.0, combined_med)))
             cur_bpm = tempo_changes[start_bar + 1]
 
@@ -1886,9 +1909,9 @@ def _plan_lh_clefs(
     def _is_comfortable_treble_bar(m_num: int) -> bool:
         ps = bar_pitches[m_num]
         # Elaine Gould p. 306: Treble clef is comfortable down to G3 (55) when the chord/phrase
-        # sits around middle C or higher (median >= C4, top >= F#4) rather than stacking ledger lines above bass.
+        # sits around B3/C4 or higher (median >= B3, top >= F#4) rather than stacking ledger lines above bass.
         return (min(ps) >= 60 and max(ps) >= 67) or (
-            min(ps) >= 55 and statistics.median(ps) >= 60 and max(ps) >= 66
+            min(ps) >= 55 and statistics.median(ps) >= 59 and max(ps) >= 66
         )
 
     def _is_extreme_bass_ledger_bar(m_num: int) -> bool:
@@ -1897,7 +1920,9 @@ def _plan_lh_clefs(
 
     def _needs_bass_return(m_num: int) -> bool:
         ps = bar_pitches[m_num]
-        return min(ps) < 53 or (min(ps) < 58 and statistics.median(ps) < 60)
+        # Stay cleanly in Treble Clef across G3/A3 chords (<= 2 ledger lines below treble);
+        # return to Bass Clef once notes genuinely dip below E3 (52) or below G3 with low median (< B3).
+        return min(ps) < 52 or (min(ps) < 55 and statistics.median(ps) < 59)
 
     # 1. Opening clef: open in Treble only if the initial non-empty phrase genuinely lives in treble register
     first_idx = 0
@@ -1956,8 +1981,19 @@ def _plan_lh_clefs(
                 cur_treble = True
                 bars_since_switch = 0
         else:
-            # Currently in Treble Clef: return to Bass when notes drop into bass register
-            if _needs_bass_return(m_num) and (bars_since_switch >= 2 or lo_p < 55):
+            # Currently in Treble Clef: return to Bass when notes drop into bass register.
+            # Avoid 1-bar Treble->Bass->Treble clef sandwiches when the bar only dips to D3..F#3 (>= 50)
+            # and the very next non-empty bar returns to comfortable treble register.
+            next_back_to_treble = (
+                idx + 1 < len(non_empty_bars)
+                and _is_comfortable_treble_bar(non_empty_bars[idx + 1])
+                and lo_p >= 50
+            )
+            if (
+                _needs_bass_return(m_num)
+                and not next_back_to_treble
+                and (bars_since_switch >= 2 or lo_p < 55)
+            ):
                 switches[m_num] = False
                 cur_treble = False
                 bars_since_switch = 0
@@ -2509,12 +2545,26 @@ def draft_score_from_audio(
     )
 
     all_vels = [v for _, _, _, v in quantized]
-    vel_lo = min(all_vels) if all_vels else 40.0
-    vel_hi = max(all_vels) if all_vels else 100.0
+    if all_vels:
+        p05 = float(np.percentile(all_vels, 5))
+        p95 = float(np.percentile(all_vels, 95))
+        # Anchor dynamic normalization with physical MIDI bounds so a gentle piece (p95 ~ 75)
+        # doesn't get stretched to 'f'/'ff' and a single ghost note (vel ~ 12) doesn't skew the floor.
+        vel_lo = max(20.0, min(p05, 36.0))
+        vel_hi = max(96.0, p95)
+    else:
+        vel_lo, vel_hi = 36.0, 96.0
     vels_by_bar: dict[int, list[float]] = defaultdict(list)
     for o_q, _, _, vel in quantized:
         m_idx = int(o_q // beats_per_bar) + 1
         vels_by_bar[m_idx].append(_normalize_velocity(vel, vel_lo, vel_hi))
+
+    rh_ottava_spans = _plan_rh_ottava(rh_events, beats_per_bar, measure_count)
+    rh_ottava_bars = {m for s, e in rh_ottava_spans for m in range(s, e + 1)}
+    # Never place a mid-piece metronome mark inside an active 8va span where it collides with the 8va line
+    tempo_changes_by_bar = {
+        m_k: t_v for m_k, t_v in tempo_changes_by_bar.items() if m_k not in rh_ottava_bars
+    }
 
     sc = stream.Score()
     sc.metadata = metadata.Metadata()
@@ -2587,9 +2637,6 @@ def draft_score_from_audio(
 
         rh_part.append(m_rh)
         lh_part.append(m_lh)
-
-    rh_ottava_spans = _plan_rh_ottava(rh_events, beats_per_bar, measure_count)
-    rh_ottava_bars = {m for s, e in rh_ottava_spans for m in range(s, e + 1)}
 
     for p_beam, init_tr, oct_b in (
         (rh_part, True, rh_ottava_bars),

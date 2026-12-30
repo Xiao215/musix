@@ -828,3 +828,58 @@ def test_concert_engraving_standards() -> None:
         platform="youtube",
     )
     assert yt_quoted.title == "Evening Star"
+
+    # 9. Visual Round-2/3 engraving refinements (3+3+2 tresillo, LH treble hysteresis,
+    #    cold-start & mid-register hand splitting, calibrated quiet dynamics, tempo/8va collision guard)
+    from services.mir_worker.audio_drafter import _split_hands_continuity
+
+    # 3+3+2 bossa/tresillo middle dotted quarter (1.5..3.0) stays intact as [1.5] for notes,
+    # while rests and arbitrary crossings still split cleanly across beat 2.0.
+    assert _decompose_clean_durations(1.5, cursor=1.5, beats_per_bar=4, is_rest=False) == [1.5]
+    assert _decompose_clean_durations(1.5, cursor=1.5, beats_per_bar=4, is_rest=True) == [0.5, 1.0]
+
+    # LH Treble Clef stays across G3/B3/D4/F#4 and suppresses 1-bar Treble->Bass->Treble dips (>= D3)
+    hysteresis_lh = [
+        (0.0, 2.0, 57, 70.0, None), (0.0, 2.0, 60, 70.0, None), (0.0, 2.0, 64, 70.0, None), (0.0, 2.0, 67, 70.0, None),
+        (4.0, 2.0, 55, 70.0, None), (4.0, 2.0, 59, 70.0, None), (4.0, 2.0, 62, 70.0, None), (4.0, 2.0, 66, 70.0, None),
+        (8.0, 2.0, 52, 70.0, None), (8.0, 2.0, 57, 70.0, None), (8.0, 2.0, 60, 70.0, None), (8.0, 2.0, 64, 70.0, None),
+        (12.0, 2.0, 57, 70.0, None), (12.0, 2.0, 60, 70.0, None), (12.0, 2.0, 64, 70.0, None), (12.0, 2.0, 67, 70.0, None),
+    ]
+    lh_tr_h, lh_sw_h = _plan_lh_clefs(hysteresis_lh, beats_per_bar=4, measure_count=4)
+    assert lh_tr_h is True
+    assert lh_sw_h == {}
+
+    # Cold-start high-register octave chord [G4, B4, D5, G5] splits cleanly into LH=[G4,B4,D5] + RH=[G5]
+    high_open = [
+        (0.0, 1.0, 67, 68.0), (0.0, 1.0, 71, 68.0), (0.0, 1.0, 74, 68.0), (0.0, 1.0, 79, 74.0),
+        (0.5, 0.5, 86, 76.0),
+        (1.0, 1.0, 67, 66.0), (1.0, 1.0, 71, 66.0), (1.0, 1.0, 74, 66.0), (1.0, 1.0, 86, 75.0),
+    ]
+    rh_open, lh_open = _split_hands_continuity(high_open)
+    assert sorted(ev[2] for ev in lh_open if ev[0] == 0.0) == [67, 71, 74]
+    assert sorted(ev[2] for ev in rh_open if ev[0] == 0.0) == [79]
+
+    # Mid-register bass+melody [Ab3, Eb4, G4] splits into LH=[Ab3] + RH=[Eb4, G4] instead of leaving RH empty
+    mid_bm = [
+        (0.0, 1.0, 67, 65.0), (1.0, 1.0, 63, 62.0),  # solo intro stays entirely in RH
+        (4.0, 1.0, 56, 66.0), (4.0, 1.0, 63, 68.0), (4.0, 1.0, 67, 70.0),
+    ]
+    rh_bm, lh_bm = _split_hands_continuity(mid_bm)
+    assert [ev[2] for ev in lh_bm if ev[0] < 4.0] == []
+    assert sorted(ev[2] for ev in lh_bm if ev[0] == 4.0) == [56]
+    assert sorted(ev[2] for ev in rh_bm if ev[0] == 4.0) == [63, 67]
+
+    # Quiet recording (vel 25..76, m.1 vel ~58) never inflates opening dynamic to 'f' or 'ff'
+    quiet_notes = [
+        PerformedNote(midi=67 if i % 2 == 0 else 72, onset_sec=i * 0.5 + 0.1, offset_sec=i * 0.5 + 0.5, velocity=58.0 if i < 8 else (25.0 + (i % 5) * 12.0))
+        for i in range(24)
+    ]
+    orig_neural2 = ad_mod.transcribe_audio_neural
+    ad_mod.transcribe_audio_neural = lambda _b, _f: (quiet_notes, [], 13.0, "MockNeural")
+    try:
+        q_draft = draft_score_from_audio(b"mock", "quiet_piece.wav", title="Quiet Piece")
+    finally:
+        ad_mod.transcribe_audio_neural = orig_neural2
+    q_root = ET.fromstring(q_draft.musicxml_bytes)
+    q_m1_dyns = [d.tag for d in q_root.findall(".//measure[@number='1']//dynamics/*")]
+    assert q_m1_dyns and q_m1_dyns[0] in ("p", "mp", "mf")
