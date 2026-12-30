@@ -309,12 +309,30 @@ export function CatalogPreviewModal({
             >
               {item.title}
             </h2>
-            <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginTop: 2 }}>
-              {item.composer}
-              <span className="mono" style={{ color: "var(--ink-muted)", marginLeft: 8, fontSize: 11.5 }}>
-                {preview?.keySignature ?? item.keySignature} · {preview?.timeSignature ?? item.timeSignature}
-                {preview?.measureCount ? ` · ${preview.measureCount} bars` : ""}
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: "4px 10px",
+                fontSize: 12.5,
+                color: "var(--ink-secondary)",
+                marginTop: 3,
+                fontVariantNumeric: "tabular-nums",
+              }}
+            >
+              <span>{item.composer}</span>
+              <span style={{ color: "var(--ink-muted)", fontSize: 12 }}>
+                {preview?.keySignature ?? item.keySignature}
               </span>
+              <span style={{ color: "var(--ink-muted)", fontSize: 12 }}>
+                {preview?.timeSignature ?? item.timeSignature}
+              </span>
+              {preview?.measureCount ? (
+                <span style={{ color: "var(--ink-muted)", fontSize: 12 }}>
+                  {preview.measureCount} bars
+                </span>
+              ) : null}
             </div>
           </div>
 

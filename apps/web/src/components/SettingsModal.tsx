@@ -606,7 +606,7 @@ export function SettingsModal({
                     type="range"
                     min={0.6}
                     max={1.4}
-                    step={0.05}
+                    step={0.01}
                     value={draft.sheet.defaultZoom}
                     onChange={(e) =>
                       updateDraft(

@@ -927,19 +927,6 @@ export function SheetStudioView({
                 }}
               >
                 <div className="sheet-folio-frame">
-                  <button
-                    type="button"
-                    className="sheet-card-delete"
-                    aria-label={`Delete ${w.title}`}
-                    title="Delete sheet"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onDeleteWork(w.id, w.title);
-                    }}
-                  >
-                    <Trash2 size={13} />
-                  </button>
-
                   <SheetThumbnail
                     editionId={primaryEd.id}
                     title={w.title}
@@ -948,7 +935,21 @@ export function SheetStudioView({
                 </div>
 
                 <div className="sheet-card-footer">
-                  <div className="sheet-card-title">{w.title}</div>
+                  <div className="sheet-card-title-row">
+                    <div className="sheet-card-title">{w.title}</div>
+                    <button
+                      type="button"
+                      className="sheet-card-delete"
+                      aria-label={`Delete ${w.title}`}
+                      title="Delete sheet"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteWork(w.id, w.title);
+                      }}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
                   <div className="sheet-card-composer">{w.composer}</div>
                   <div className="sheet-card-meta">
                     <span>{primaryEd.keySignature}</span>
