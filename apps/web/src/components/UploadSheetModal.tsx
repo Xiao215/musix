@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { Camera, CheckCircle2, FileUp, Loader2, Sparkles, Upload, X } from "lucide-react";
 import {
-  GENRE_PROFILES,
   requestByokVisionMarkings,
   type AppSettings,
   type GenreProfile,
@@ -34,7 +33,7 @@ export function UploadSheetModal({
   const [title, setTitle] = useState("");
   const [composer, setComposer] = useState("");
   const [editionLabel, setEditionLabel] = useState("My Practice Edition");
-  const [genreProfile, setGenreProfile] = useState<GenreProfile>("classical");
+  const genreProfile: GenreProfile = "classical";
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -305,35 +304,16 @@ export function UploadSheetModal({
                 </div>
               </div>
 
-              <div className="form-grid-2">
-                <div className="field-group">
-                  <label className="field-label" htmlFor="sheet-edition-input">
-                    Edition Label
-                  </label>
-                  <input
-                    id="sheet-edition-input"
-                    className="input"
-                    value={editionLabel}
-                    onChange={(e) => setEditionLabel(e.target.value)}
-                  />
-                </div>
-                <div className="field-group">
-                  <label className="field-label" htmlFor="sheet-genre-select">
-                    Genre Evaluation Profile
-                  </label>
-                  <select
-                    id="sheet-genre-select"
-                    className="select"
-                    value={genreProfile}
-                    onChange={(e) => setGenreProfile(e.target.value as GenreProfile)}
-                  >
-                    {GENRE_PROFILES.map((g) => (
-                      <option key={g.id} value={g.id}>
-                        {g.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+              <div className="field-group">
+                <label className="field-label" htmlFor="sheet-edition-input">
+                  Edition Label
+                </label>
+                <input
+                  id="sheet-edition-input"
+                  className="input"
+                  value={editionLabel}
+                  onChange={(e) => setEditionLabel(e.target.value)}
+                />
               </div>
 
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>

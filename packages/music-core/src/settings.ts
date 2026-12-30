@@ -12,7 +12,7 @@ export type AiProviderPresetId =
 export type VisionDetailMode = "low" | "high";
 export type GradingStrictness = "encouraging" | "balanced" | "conservatory";
 export type CoachingTone = "supportive" | "direct" | "technical";
-export type SettingsTabId = "ai" | "coach" | "audio" | "sheet" | "storage";
+export type SettingsTabId = "general" | "ai" | "practice" | "shortcuts";
 
 export interface AiProviderPresetMeta {
   id: AiProviderPresetId;
@@ -104,17 +104,18 @@ export const AI_PROVIDER_CATALOG: AiProviderPresetMeta[] = [
   },
   {
     id: "local_bridge",
-    label: "Local CLI Bridge",
+    label: "CLI Bridge (Local / Tailscale)",
     shortLabel: "CLI Bridge",
-    badge: "127.0.0.1:8787",
-    description: "Connect to a local OpenAI-compatible subscription bridge (e.g. cli-bridge).",
+    badge: "cli-bridge /v1",
+    description:
+      "Connect to your local (127.0.0.1:8787/v1) or Tailscale (*.ts.net) OpenAI-compatible cli-bridge server with full tool-calling support.",
     protocol: "openai_compat",
     defaultBaseUrl: "http://127.0.0.1:8787/v1",
-    defaultCoachModel: "claude-sonnet-4-5",
-    defaultVisionModel: "",
+    defaultCoachModel: "sonnet",
+    defaultVisionModel: "haiku",
     defaultAudioModel: "",
     needsApiKey: false,
-    apiKeyPlaceholder: "(optional)",
+    apiKeyPlaceholder: "sk-bridge-... (optional for localhost)",
   },
   {
     id: "custom",
@@ -210,7 +211,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     showAiPedalOverlay: true,
     showDynamicsOverlay: true,
     showPracticeHeatmap: true,
-    defaultZoom: 1.0,
+    defaultZoom: 0.78,
   },
   storage: {
     provider: "local",
@@ -337,7 +338,7 @@ export function sanitizeAppSettings(raw: unknown): AppSettings {
         typeof sheetRaw.showPracticeHeatmap === "boolean"
           ? sheetRaw.showPracticeHeatmap
           : DEFAULT_APP_SETTINGS.sheet.showPracticeHeatmap,
-      defaultZoom: clampNumber(sheetRaw.defaultZoom, 1.0, 0.5, 2.0),
+      defaultZoom: clampNumber(sheetRaw.defaultZoom, 0.78, 0.5, 2.0),
     },
     storage: {
       provider: storageRaw.provider === "backblaze_b2" ? "backblaze_b2" : "local",

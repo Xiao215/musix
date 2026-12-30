@@ -10,11 +10,11 @@ from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from music21 import converter
 from music21.musicxml import m21ToXml
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, select
+from sqlalchemy import desc, or_, select
 
 from services.mir_worker.aligner import align_performance_to_score
 from services.mir_worker.audio_transcriber import (
@@ -28,15 +28,33 @@ from services.mir_worker.score_parser import _extract_musicxml_bytes, parse_scor
 from services.mir_worker.synth_test_utils import audio_to_wav_bytes, synthesize_piano_audio
 
 from .ai_proxy import forward_ai_proxy_request
+from .auth import (
+    OAUTH_STATE_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SEC,
+    build_google_auth_url,
+    create_oauth_state,
+    create_session_token,
+    exchange_google_code,
+    get_current_user_id,
+    is_google_oauth_configured,
+    verify_oauth_state,
+)
+from .config import config
 from .db import (
     EditionRow,
     OverlayRow,
     PracticeSessionRow,
+    TagRow,
+    UserRow,
     WorkRow,
+    WorkTagRow,
     get_session_factory,
     init_db_and_seed,
     serialize_edition,
     serialize_overlay,
+    serialize_tag,
+    serialize_user,
     serialize_work,
 )
 from .settings_store import load_settings_masked, load_settings_raw, save_settings_raw
@@ -176,12 +194,155 @@ async def get_settings():
 async def update_settings(request: Request):
     body = await request.json()
     incoming = body.get("settings") if isinstance(body, dict) and "settings" in body else body
-    save_settings_raw(incoming if isinstance(incoming, dict) else {})
+    saved = save_settings_raw(incoming if isinstance(incoming, dict) else {})
+    # If signed in with Google, bind the user's Backblaze B2 vault settings to their account in DB
+    uid = get_current_user_id(request)
+    if uid and isinstance(saved.get("storage"), dict):
+        factory = get_session_factory()
+        async with factory() as session:
+            user = await session.get(UserRow, uid)
+            if user is not None:
+                user.b2_config_json = json.dumps(saved["storage"])
+                await session.commit()
     return {
         "ok": True,
         "settings": load_settings_masked(),
         "storageInfo": storage.active_provider_info(),
     }
+
+
+# ------------------------------------------------------------------
+# Google OAuth 2.0 & Account / DB / Backblaze B2 Binding
+# ------------------------------------------------------------------
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+    uid = get_current_user_id(request)
+    user_payload = None
+    if uid:
+        factory = get_session_factory()
+        async with factory() as session:
+            user = await session.get(UserRow, uid)
+            if user is not None:
+                user_payload = serialize_user(user)
+    return {
+        "user": user_payload,
+        "googleOAuthConfigured": is_google_oauth_configured(),
+        "redirectUri": config.musix_google_redirect_uri,
+    }
+
+
+@app.get("/api/auth/google/login")
+async def auth_google_login():
+    if not is_google_oauth_configured():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Google Sign-In is not configured yet. Set MUSIX_GOOGLE_CLIENT_ID and "
+                "MUSIX_GOOGLE_CLIENT_SECRET in .env and add "
+                f"{config.musix_google_redirect_uri} as an authorized redirect URI."
+            ),
+        )
+    state = create_oauth_state()
+    resp = RedirectResponse(url=build_google_auth_url(state), status_code=302)
+    resp.set_cookie(
+        key=OAUTH_STATE_COOKIE_NAME,
+        value=state,
+        max_age=600,
+        httponly=True,
+        samesite="lax",
+    )
+    return resp
+
+
+@app.get("/api/auth/google/callback")
+async def auth_google_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    frontend = config.musix_frontend_origin.rstrip("/")
+    if error:
+        return RedirectResponse(url=f"{frontend}/?auth_error={error}", status_code=302)
+    cookie_state = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
+    if not code or not verify_oauth_state(cookie_state, state):
+        raise HTTPException(status_code=400, detail="Invalid or expired Google OAuth state.")
+
+    try:
+        profile = await exchange_google_code(code)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Google sign-in failed: {exc}") from exc
+
+    factory = get_session_factory()
+    async with factory() as session:
+        user = (
+            await session.execute(select(UserRow).where(UserRow.google_sub == profile["sub"]))
+        ).scalar_one_or_none()
+        local_raw = load_settings_raw()
+        local_storage = local_raw.get("storage") if isinstance(local_raw.get("storage"), dict) else {}
+
+        if user is None:
+            user = UserRow(
+                id=f"usr-{uuid.uuid4().hex[:10]}",
+                google_sub=profile["sub"],
+                email=profile["email"],
+                name=profile["name"],
+                avatar_url=profile["avatar_url"],
+                b2_config_json=json.dumps(local_storage) if local_storage.get("provider") == "backblaze_b2" else "{}",
+            )
+            session.add(user)
+        else:
+            user.email = profile["email"]
+            user.name = profile["name"]
+            user.avatar_url = profile["avatar_url"]
+            # Restore user's bound B2 bucket if saved on their account; else bind current local B2
+            saved_b2 = json.loads(user.b2_config_json or "{}")
+            if saved_b2.get("provider") == "backblaze_b2" and saved_b2.get("b2BucketName"):
+                save_settings_raw({"storage": saved_b2})
+            elif local_storage.get("provider") == "backblaze_b2" and local_storage.get("b2BucketName"):
+                user.b2_config_json = json.dumps(local_storage)
+        await session.commit()
+        user_id = user.id
+
+    token = create_session_token(user_id)
+    resp = RedirectResponse(url=f"{frontend}/", status_code=302)
+    resp.delete_cookie(OAUTH_STATE_COOKIE_NAME)
+    resp.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=SESSION_TTL_SEC,
+        httponly=True,
+        samesite="lax",
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+async def auth_logout():
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(SESSION_COOKIE_NAME)
+    return resp
+
+
+@app.post("/api/auth/bind-local")
+async def auth_bind_local(request: Request):
+    """Bind all unowned local works and practice sessions in SQLite to the signed-in Google account."""
+    uid = get_current_user_id(request)
+    if not uid:
+        raise HTTPException(status_code=401, detail="Sign in with Google first.")
+    factory = get_session_factory()
+    async with factory() as session:
+        unowned_works = (
+            await session.execute(select(WorkRow).where(WorkRow.owner_user_id.is_(None)))
+        ).scalars().all()
+        for w in unowned_works:
+            w.owner_user_id = uid
+        unowned_sessions = (
+            await session.execute(
+                select(PracticeSessionRow).where(PracticeSessionRow.owner_user_id.is_(None))
+            )
+        ).scalars().all()
+        for s in unowned_sessions:
+            s.owner_user_id = uid
+        await session.commit()
+    return {"ok": True, "boundWorks": len(unowned_works), "boundSessions": len(unowned_sessions)}
 
 
 @app.post("/api/ai/proxy")
@@ -208,12 +369,14 @@ async def presign_upload(req: PresignUploadRequest):
 
 
 @app.get("/api/works")
-async def list_works():
+async def list_works(request: Request):
+    uid = get_current_user_id(request)
     factory = get_session_factory()
     async with factory() as session:
-        rows = (
-            await session.execute(select(WorkRow).order_by(desc(WorkRow.created_at)))
-        ).scalars().all()
+        stmt = select(WorkRow).order_by(desc(WorkRow.created_at))
+        if uid:
+            stmt = stmt.where(or_(WorkRow.owner_user_id == uid, WorkRow.owner_user_id.is_(None)))
+        rows = (await session.execute(stmt)).scalars().all()
         return {"works": [serialize_work(w) for w in rows]}
 
 
@@ -225,6 +388,296 @@ async def get_work(work_id: str):
         if not row:
             raise HTTPException(status_code=404, detail="Work not found")
         return {"work": serialize_work(row)}
+
+
+# ------------------------------------------------------------------
+# Sheet Tag System (flat colored tags + AI auto-tagging, selfmp3-style)
+# ------------------------------------------------------------------
+
+
+class CreateTagRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+    hue: int | None = Field(default=None, ge=0, le=359)
+
+
+class PatchTagRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=60)
+    hue: int | None = Field(default=None, ge=0, le=359)
+
+
+class PatchWorkTagsRequest(BaseModel):
+    add: list[str] = Field(default_factory=list)
+    remove: list[str] = Field(default_factory=list)
+
+
+async def _get_or_create_tag(session, raw_name: str, hue: int | None = None) -> TagRow:
+    from services.mir_worker.tag_service import new_tag_hue, normalize_tag_name
+
+    clean_name = normalize_tag_name(raw_name)
+    lower = clean_name.lower()
+    existing = (
+        await session.execute(select(TagRow).where(TagRow.name_lower == lower))
+    ).scalar_one_or_none()
+    if existing is not None:
+        return existing
+    all_hues = [
+        int(h) for h in (await session.execute(select(TagRow.hue))).scalars().all()
+    ]
+    chosen_hue = new_tag_hue(clean_name, hue, all_hues)
+    row = TagRow(
+        id=f"tag-{uuid.uuid4().hex[:10]}",
+        name=clean_name,
+        name_lower=lower,
+        hue=chosen_hue,
+    )
+    session.add(row)
+    await session.flush()
+    return row
+
+
+async def _list_tags_with_counts(session) -> list[dict]:
+    tags = (await session.execute(select(TagRow))).scalars().all()
+    joins = (await session.execute(select(WorkTagRow))).scalars().all()
+    counts: dict[str, int] = {}
+    for j in joins:
+        counts[j.tag_id] = counts.get(j.tag_id, 0) + 1
+    out = [serialize_tag(t, counts.get(t.id, 0)) for t in tags]
+    out.sort(key=lambda item: (-item["sheetCount"], item["name"].lower()))
+    return out
+
+
+async def _apply_work_tag_delta(
+    session,
+    work_id: str,
+    add_tokens: list[str],
+    remove_tokens: list[str],
+    source: str = "user",
+) -> WorkRow:
+    work = await session.get(WorkRow, work_id)
+    if work is None:
+        raise HTTPException(status_code=404, detail="Work not found")
+
+    # Resolve removals (accept either tag ID or tag name case-insensitively)
+    if remove_tokens:
+        rem_lower = {t.strip().lower() for t in remove_tokens if t.strip()}
+        existing_joins = (
+            await session.execute(select(WorkTagRow).where(WorkTagRow.work_id == work_id))
+        ).scalars().all()
+        for wt in existing_joins:
+            t_name = wt.tag.name_lower if wt.tag else ""
+            if wt.tag_id.lower() in rem_lower or t_name in rem_lower:
+                await session.delete(wt)
+
+    # Resolve additions (accept existing tag ID or create-by-name)
+    if add_tokens:
+        current_tag_ids = {
+            r[0]
+            for r in (
+                await session.execute(
+                    select(WorkTagRow.tag_id).where(WorkTagRow.work_id == work_id)
+                )
+            ).all()
+        }
+        for tok in add_tokens:
+            clean_tok = tok.strip()
+            if not clean_tok:
+                continue
+            tag_row = await session.get(TagRow, clean_tok)
+            if tag_row is None:
+                try:
+                    tag_row = await _get_or_create_tag(session, clean_tok)
+                except ValueError:
+                    continue
+            if tag_row.id not in current_tag_ids:
+                session.add(WorkTagRow(work_id=work_id, tag_id=tag_row.id, source=source))
+                current_tag_ids.add(tag_row.id)
+
+    await session.commit()
+    session.expire_all()
+    reloaded = (await session.execute(select(WorkRow).where(WorkRow.id == work_id))).scalar_one()
+    return reloaded
+
+
+@app.get("/api/tags")
+async def list_tags():
+    factory = get_session_factory()
+    async with factory() as session:
+        return {"tags": await _list_tags_with_counts(session)}
+
+
+@app.post("/api/tags")
+async def create_tag(req: CreateTagRequest):
+    factory = get_session_factory()
+    async with factory() as session:
+        try:
+            row = await _get_or_create_tag(session, req.name, req.hue)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await session.commit()
+        tags = await _list_tags_with_counts(session)
+        created = next((t for t in tags if t["id"] == row.id), serialize_tag(row, 0))
+        return {"tag": created, "tags": tags}
+
+
+@app.patch("/api/tags/{tag_id}")
+async def update_tag(tag_id: str, req: PatchTagRequest):
+    from services.mir_worker.tag_service import normalize_tag_name
+
+    factory = get_session_factory()
+    async with factory() as session:
+        row = await session.get(TagRow, tag_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Tag not found")
+        if req.name is not None:
+            try:
+                clean = normalize_tag_name(req.name)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            clash = (
+                await session.execute(
+                    select(TagRow).where(TagRow.name_lower == clean.lower(), TagRow.id != tag_id)
+                )
+            ).scalar_one_or_none()
+            if clash is not None:
+                raise HTTPException(status_code=409, detail=f'A tag called "{clean}" already exists.')
+            row.name = clean
+            row.name_lower = clean.lower()
+        if req.hue is not None:
+            row.hue = int(req.hue) % 360
+        await session.commit()
+        tags = await _list_tags_with_counts(session)
+        updated = next((t for t in tags if t["id"] == tag_id), serialize_tag(row, 0))
+        return {"tag": updated, "tags": tags}
+
+
+@app.delete("/api/tags/{tag_id}")
+async def delete_tag(tag_id: str):
+    factory = get_session_factory()
+    async with factory() as session:
+        row = await session.get(TagRow, tag_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Tag not found")
+        await session.delete(row)
+        await session.commit()
+        return {"ok": True, "tags": await _list_tags_with_counts(session)}
+
+
+@app.patch("/api/works/{work_id}/tags")
+async def patch_work_tags(work_id: str, req: PatchWorkTagsRequest):
+    factory = get_session_factory()
+    async with factory() as session:
+        reloaded = await _apply_work_tag_delta(session, work_id, req.add, req.remove, source="user")
+        tags = await _list_tags_with_counts(session)
+        return {"work": serialize_work(reloaded), "tags": tags}
+
+
+@app.post("/api/works/{work_id}/auto-tag")
+async def auto_tag_work(work_id: str):
+    """Use connected AI (or music-knowledge fallback) to tag a sheet based on composer, form, and mood."""
+    from services.mir_worker.tag_service import suggest_tags_for_works
+
+    factory = get_session_factory()
+    async with factory() as session:
+        row = await session.get(WorkRow, work_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Work not found")
+        work_data = serialize_work(row)
+        existing_tags = await _list_tags_with_counts(session)
+
+    ed0 = work_data["editions"][0] if work_data["editions"] else {}
+    meta = [
+        {
+            "id": work_data["id"],
+            "title": work_data["title"],
+            "composer": work_data["composer"],
+            "keySignature": ed0.get("keySignature", ""),
+            "timeSignature": ed0.get("timeSignature", ""),
+            "tempoBpm": ed0.get("tempoBpm", 96),
+            "measureCount": ed0.get("measureCount", 0),
+            "currentTags": [t["name"] for t in work_data.get("tags", [])],
+        }
+    ]
+    ai_cfg = (load_settings_raw().get("ai") or {})
+    suggestions, source = await suggest_tags_for_works(
+        meta, existing_tags, proxy_fn=forward_ai_proxy_request, ai_settings=ai_cfg
+    )
+    added_names, reason = suggestions.get(work_id, ([], ""))
+
+    async with factory() as session:
+        reloaded = await _apply_work_tag_delta(session, work_id, added_names, [], source="ai")
+        tags = await _list_tags_with_counts(session)
+        return {
+            "work": serialize_work(reloaded),
+            "addedTags": added_names,
+            "reason": reason,
+            "source": source,
+            "tags": tags,
+        }
+
+
+@app.post("/api/tags/auto-tag-untagged")
+async def auto_tag_untagged_works(request: Request):
+    """Automatically tag all sheets in the vault that currently have no tags."""
+    from services.mir_worker.tag_service import suggest_tags_for_works
+
+    uid = get_current_user_id(request)
+    factory = get_session_factory()
+    async with factory() as session:
+        stmt = select(WorkRow).order_by(desc(WorkRow.created_at))
+        if uid:
+            stmt = stmt.where(or_(WorkRow.owner_user_id == uid, WorkRow.owner_user_id.is_(None)))
+        rows = (await session.execute(stmt)).scalars().all()
+        existing_tags = await _list_tags_with_counts(session)
+        untagged_meta = []
+        for r in rows:
+            w = serialize_work(r)
+            if not w.get("tags"):
+                ed0 = w["editions"][0] if w["editions"] else {}
+                untagged_meta.append(
+                    {
+                        "id": w["id"],
+                        "title": w["title"],
+                        "composer": w["composer"],
+                        "keySignature": ed0.get("keySignature", ""),
+                        "timeSignature": ed0.get("timeSignature", ""),
+                        "tempoBpm": ed0.get("tempoBpm", 96),
+                        "measureCount": ed0.get("measureCount", 0),
+                        "currentTags": [],
+                    }
+                )
+
+    if not untagged_meta:
+        async with factory() as session:
+            all_rows = (await session.execute(select(WorkRow).order_by(desc(WorkRow.created_at)))).scalars().all()
+            return {
+                "taggedCount": 0,
+                "source": "none",
+                "works": [serialize_work(w) for w in all_rows],
+                "tags": await _list_tags_with_counts(session),
+            }
+
+    ai_cfg = (load_settings_raw().get("ai") or {})
+    suggestions, source = await suggest_tags_for_works(
+        untagged_meta, existing_tags, proxy_fn=forward_ai_proxy_request, ai_settings=ai_cfg
+    )
+
+    tagged_count = 0
+    async with factory() as session:
+        for wid, (tag_names, _reason) in suggestions.items():
+            if tag_names:
+                await _apply_work_tag_delta(session, wid, tag_names, [], source="ai")
+                tagged_count += 1
+        stmt = select(WorkRow).order_by(desc(WorkRow.created_at))
+        if uid:
+            stmt = stmt.where(or_(WorkRow.owner_user_id == uid, WorkRow.owner_user_id.is_(None)))
+        all_rows = (await session.execute(stmt)).scalars().all()
+        tags = await _list_tags_with_counts(session)
+        return {
+            "taggedCount": tagged_count,
+            "source": source,
+            "works": [serialize_work(w) for w in all_rows],
+            "tags": tags,
+        }
 
 
 @app.delete("/api/works/{work_id}")
@@ -255,6 +708,14 @@ async def delete_work(work_id: str):
         await session.delete(row)
         await session.commit()
 
+    # Evict cached reference audio and parsed scores for deleted editions
+    if edition_ids:
+        ed_set = set(edition_ids)
+        for k in [k for k in _REFERENCE_AUDIO_CACHE if k[0] in ed_set]:
+            _REFERENCE_AUDIO_CACHE.pop(k, None)
+        for k in [k for k in _ASSISTANT_SCORE_CACHE if k[0] in ed_set]:
+            _ASSISTANT_SCORE_CACHE.pop(k, None)
+
     for key in keys_to_delete:
         await asyncio.to_thread(storage.delete_key, key)
     return {"ok": True}
@@ -262,6 +723,7 @@ async def delete_work(work_id: str):
 
 @app.post("/api/sheets/upload")
 async def upload_sheet(
+    request: Request,
     file: UploadFile = File(...),
     title: str = Form(""),
     composer: str = Form(""),
@@ -313,6 +775,7 @@ async def upload_sheet(
         if target_work is None:
             target_work = WorkRow(
                 id=f"work-{uuid.uuid4().hex[:10]}",
+                owner_user_id=get_current_user_id(request),
                 title=title.strip() or parsed.title,
                 composer=composer.strip() or parsed.composer,
                 genre_profile=(
@@ -333,25 +796,29 @@ async def upload_sheet(
             "application/vnd.recordare.musicxml+xml",
         )
 
-        edition = EditionRow(
-            id=edition_id,
-            work_id=target_work.id,
-            label=editionLabel.strip() or "Uploaded Edition",
-            source_type=source_type,
-            measure_count=parsed.measure_count,
-            key_signature=parsed.key_signature,
-            time_signature=parsed.time_signature,
-            tempo_bpm=parsed.tempo_bpm,
-            has_dynamics=len(parsed.dynamics) > 0,
-            has_pedal_markings=len(parsed.pedal_marks) > 0,
-            qa_score=parsed.qa_score,
-            qa_issues_json=json.dumps([i.to_dict() for i in parsed.qa_issues]),
-            pitch_contour_hash=parsed.pitch_contour_hash,
-            storage_key=storage_key,
-        )
-        target_work_id = target_work.id
-        session.add(edition)
-        await session.commit()
+        try:
+            edition = EditionRow(
+                id=edition_id,
+                work_id=target_work.id,
+                label=editionLabel.strip() or "Uploaded Edition",
+                source_type=source_type,
+                measure_count=parsed.measure_count,
+                key_signature=parsed.key_signature,
+                time_signature=parsed.time_signature,
+                tempo_bpm=parsed.tempo_bpm,
+                has_dynamics=len(parsed.dynamics) > 0,
+                has_pedal_markings=len(parsed.pedal_marks) > 0,
+                qa_score=parsed.qa_score,
+                qa_issues_json=json.dumps([i.to_dict() for i in parsed.qa_issues]),
+                pitch_contour_hash=parsed.pitch_contour_hash,
+                storage_key=storage_key,
+            )
+            target_work_id = target_work.id
+            session.add(edition)
+            await session.commit()
+        except Exception:
+            await asyncio.to_thread(storage.delete_key, storage_key)
+            raise
         session.expire_all()
         reloaded_work = (
             await session.execute(select(WorkRow).where(WorkRow.id == target_work_id))
@@ -411,6 +878,19 @@ async def patch_overlay(overlay_id: str, req: OverlayPatchRequest):
         await session.commit()
         await session.refresh(overlay)
         return {"overlay": serialize_overlay(overlay)}
+
+
+@app.delete("/api/overlays/{overlay_id}")
+async def delete_overlay(overlay_id: str):
+    factory = get_session_factory()
+    async with factory() as session:
+        overlay = await session.get(OverlayRow, overlay_id)
+        if not overlay:
+            raise HTTPException(status_code=404, detail="Overlay not found")
+        ed_id = overlay.edition_id
+        await session.delete(overlay)
+        await session.commit()
+    return {"ok": True, "overlayId": overlay_id, "editionId": ed_id}
 
 
 VALID_OVERLAY_TYPES = {
@@ -711,18 +1191,23 @@ async def _run_and_persist_analysis(
             content_type = AUDIO_MIME_BY_EXT[clean_ext]
             await asyncio.to_thread(storage.put_bytes, audio_key, audio_bytes, content_type)
 
-        row = PracticeSessionRow(
-            id=session_id,
-            edition_id=edition_id,
-            genre_profile=effective_genre,
-            input_source=input_source,
-            overall_score=float(report["scores"]["overall"]),
-            duration_sec=float(duration_sec),
-            audio_storage_key=audio_key,
-            report_json=json.dumps(report),
-        )
-        session.add(row)
-        await session.commit()
+        try:
+            row = PracticeSessionRow(
+                id=session_id,
+                edition_id=edition_id,
+                genre_profile=effective_genre,
+                input_source=input_source,
+                overall_score=float(report["scores"]["overall"]),
+                duration_sec=float(duration_sec),
+                audio_storage_key=audio_key,
+                report_json=json.dumps(report),
+            )
+            session.add(row)
+            await session.commit()
+        except Exception:
+            if audio_key:
+                await asyncio.to_thread(storage.delete_key, audio_key)
+            raise
 
         return {
             "session": {
@@ -992,6 +1477,27 @@ async def get_session_audio(session_id: str, request: Request):
         return _range_audio_response(data, media, request, cache_control="private, max-age=3600")
 
 
+class CoachPatchRequest(BaseModel):
+    coach: dict
+
+
+@app.patch("/api/practice/sessions/{session_id}/coach")
+async def patch_session_coach(session_id: str, req: CoachPatchRequest):
+    """Persist BYOK AI-enhanced coaching feedback onto an existing practice session."""
+    if not isinstance(req.coach, dict) or not str(req.coach.get("summary") or "").strip():
+        raise HTTPException(status_code=422, detail="Coach payload must include a non-empty summary.")
+    factory = get_session_factory()
+    async with factory() as session:
+        row = await session.get(PracticeSessionRow, session_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Session not found")
+        report = json.loads(row.report_json)
+        report["coach"] = req.coach
+        row.report_json = json.dumps(report)
+        await session.commit()
+        return {"ok": True, "sessionId": session_id, "coach": req.coach}
+
+
 @app.delete("/api/practice/sessions/{session_id}")
 async def delete_session(session_id: str):
     factory = get_session_factory()
@@ -1108,6 +1614,23 @@ async def get_edition_preview_plan(
         "usedOverlayDynamics": plan.used_overlay_dynamics,
         "usedOverlayTempos": plan.used_overlay_tempos,
         "measureTimings": [mt.to_dict() for mt in plan.measure_timings],
+        "notes": [
+            {
+                "midi": int(n.midi),
+                "onsetSec": round(n.onset_sec, 4),
+                "offsetSec": round(n.offset_sec, 4),
+                "velocity": round(n.velocity, 1),
+            }
+            for n in plan.notes
+        ],
+        "pedals": [
+            {
+                "onsetSec": round(p.onset_sec, 4),
+                "offsetSec": round(p.offset_sec, 4),
+                "depth": round(p.depth, 2),
+            }
+            for p in plan.pedals
+        ],
     }
 
 
@@ -1455,11 +1978,12 @@ class ApplyRefinementsRequest(BaseModel):
     includeDynamics: bool = True
     includePedals: bool = True
     includeTempos: bool = True
+    includeFingerings: bool = True
 
 
 @app.post("/api/sheets/{edition_id}/apply-refinements")
 async def apply_sheet_refinements(edition_id: str, req: ApplyRefinementsRequest):
-    """Materialize accepted Score Diff, Dynamics, AI Pedal, and Tempo overlays into a new clean Edition."""
+    """Materialize accepted Score Diff, Dynamics, AI Pedal, Tempo, and Fingering overlays into a new clean Edition."""
     from services.mir_worker.score_refiner import apply_refinements_to_musicxml, judge_sheet_quality
 
     factory = get_session_factory()
@@ -1479,6 +2003,7 @@ async def apply_sheet_refinements(edition_id: str, req: ApplyRefinementsRequest)
         accepted_dynamics: list[dict] = []
         accepted_pedals: list[dict] = []
         accepted_tempos: list[dict] = []
+        accepted_fingerings: list[dict] = []
         allowed_statuses = {"accepted", "proposed"} if req.acceptAllProposed else {"accepted"}
 
         for ov in edition.overlays:
@@ -1492,8 +2017,16 @@ async def apply_sheet_refinements(edition_id: str, req: ApplyRefinementsRequest)
                 accepted_pedals.extend(chosen)
             elif ov.layer_type == "reference_tempo" and req.includeTempos:
                 accepted_tempos.extend(chosen)
+            elif ov.layer_type == "fingering" and req.includeFingerings:
+                accepted_fingerings.extend(chosen)
 
-    if not accepted_diffs and not accepted_dynamics and not accepted_pedals and not accepted_tempos:
+    if (
+        not accepted_diffs
+        and not accepted_dynamics
+        and not accepted_pedals
+        and not accepted_tempos
+        and not accepted_fingerings
+    ):
         raise HTTPException(
             status_code=400,
             detail="No accepted refinement items found. Accept at least one overlay item (or enable acceptAllProposed).",
@@ -1506,6 +2039,7 @@ async def apply_sheet_refinements(edition_id: str, req: ApplyRefinementsRequest)
             accepted_dynamics=accepted_dynamics,
             accepted_pedals=accepted_pedals,
             accepted_tempos=accepted_tempos,
+            accepted_fingerings=accepted_fingerings,
         )
         parsed = parse_score_bytes(new_xml, f"{work.title}.musicxml")
         quality = judge_sheet_quality(parsed)
@@ -1728,6 +2262,143 @@ async def draft_sheet_from_audio(
     }
 
 
+class DraftFromVideoRequest(BaseModel):
+    url: str = Field(..., min_length=10, max_length=2000)
+    title: str = ""
+    composer: str = ""
+    timeSignatureHint: str = ""
+
+
+@app.post("/api/sheets/draft-from-video")
+async def draft_sheet_from_video(req: DraftFromVideoRequest, request: Request):
+    """Extract piano audio from a YouTube or Bilibili video URL via yt-dlp and transcribe into grand-staff MusicXML."""
+    from services.mir_worker.audio_drafter import draft_score_from_audio
+    from services.mir_worker.sheet_metadata import normalize_sheet_metadata_with_ai
+    from services.mir_worker.video_extractor import extract_video_piano_audio
+
+    try:
+        extracted = await asyncio.to_thread(extract_video_piano_audio, req.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    if req.title.strip() and req.composer.strip():
+        eff_title = req.title.strip()
+        eff_composer = req.composer.strip()
+    else:
+        meta = await normalize_sheet_metadata_with_ai(
+            raw_title=req.title.strip() or extracted.title,
+            channel=extracted.channel,
+            platform=extracted.platform,
+        )
+        eff_title = req.title.strip() or meta.title
+        eff_composer = req.composer.strip() or meta.credit_line
+
+    def _draft_extracted():
+        draft = draft_score_from_audio(
+            extracted.wav_bytes,
+            f"{extracted.platform}.wav",
+            title=eff_title,
+            composer=eff_composer,
+            time_signature_hint=req.timeSignatureHint.strip() or None,
+        )
+        parsed = parse_score_bytes(draft.musicxml_bytes, f"{eff_title}.musicxml")
+        return draft, parsed
+
+    try:
+        draft, parsed = await asyncio.to_thread(_draft_extracted)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except _DECODE_ERRORS as exc:
+        raise HTTPException(
+            status_code=422, detail=f"Could not transcribe extracted video audio: {exc}"
+        ) from exc
+
+    work_id = f"work-{uuid.uuid4().hex[:10]}"
+    edition_id = f"ed-{uuid.uuid4().hex[:10]}"
+    xml_key = f"sheets/{work_id}/{edition_id}/canonical.musicxml"
+    src_key = f"sheets/{work_id}/{edition_id}/source.wav"
+
+    written_keys: list[str] = []
+    try:
+        await asyncio.to_thread(
+            storage.put_bytes,
+            xml_key,
+            draft.musicxml_bytes,
+            "application/vnd.recordare.musicxml+xml",
+        )
+        written_keys.append(xml_key)
+        await asyncio.to_thread(storage.put_bytes, src_key, extracted.wav_bytes, "audio/wav")
+        written_keys.append(src_key)
+
+        factory = get_session_factory()
+        async with factory() as session:
+            work = WorkRow(
+                id=work_id,
+                owner_user_id=get_current_user_id(request),
+                title=eff_title,
+                composer=eff_composer,
+                genre_profile="classical",
+                difficulty="Video Transcription",
+            )
+            session.add(work)
+
+            edition = EditionRow(
+                id=edition_id,
+                work_id=work_id,
+                label=f"{extracted.platform.capitalize()} Piano Extraction",
+                source_type="video_draft",
+                measure_count=parsed.measure_count,
+                key_signature=parsed.key_signature,
+                time_signature=parsed.time_signature,
+                tempo_bpm=parsed.tempo_bpm,
+                has_dynamics=len(parsed.dynamics) > 0,
+                has_pedal_markings=len(parsed.pedal_marks) > 0,
+                qa_score=parsed.qa_score,
+                qa_issues_json=json.dumps([i.to_dict() for i in parsed.qa_issues]),
+                pitch_contour_hash=parsed.pitch_contour_hash,
+                storage_key=xml_key,
+                source_storage_key=src_key,
+            )
+            session.add(edition)
+            await session.commit()
+            session.expire_all()
+            reloaded_work = (
+                await session.execute(select(WorkRow).where(WorkRow.id == work_id))
+            ).scalar_one()
+            reloaded_ed = (
+                await session.execute(select(EditionRow).where(EditionRow.id == edition_id))
+            ).scalar_one()
+    except Exception:
+        for k in written_keys:
+            await asyncio.to_thread(storage.delete_key, k)
+        raise
+
+    return {
+        "work": serialize_work(reloaded_work),
+        "edition": serialize_edition(reloaded_ed),
+        "sourceVideo": {
+            "title": extracted.title,
+            "channel": extracted.channel,
+            "platform": extracted.platform,
+            "durationSec": extracted.duration_sec,
+        },
+        "draft": {
+            "estimatedBpm": draft.estimated_bpm,
+            "estimatedKey": draft.estimated_key,
+            "estimatedTimeSignature": draft.estimated_time_signature,
+            "notesDrafted": draft.notes_drafted,
+            "measuresDrafted": draft.measures_drafted,
+            "diagnostics": draft.diagnostics,
+            "quality": draft.quality_report,
+        },
+    }
+
+
+_CATALOG_PREVIEW_CACHE: dict[str, dict] = {}
+
+
 @app.get("/api/catalog/search")
 async def catalog_search(q: str = "", genre: str = ""):
     from services.mir_worker.catalog import search_open_catalog
@@ -1735,26 +2406,109 @@ async def catalog_search(q: str = "", genre: str = ""):
     return {"items": search_open_catalog(query=q, genre=genre)}
 
 
+@app.get("/api/catalog/{catalog_id}/preview")
+async def catalog_preview(catalog_id: str):
+    """Return MusicXML and concert-grand preview notes for a catalog score before importing."""
+    from services.mir_worker.catalog import fetch_catalog_entry_xml, get_catalog_entry
+    from services.mir_worker.piano_synth import build_preview_plan
+
+    entry = get_catalog_entry(catalog_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Catalog entry not found")
+
+    cached = _CATALOG_PREVIEW_CACHE.get(entry.id)
+    if cached is not None:
+        return cached
+
+    cache_dir = Path(config.musix_data_dir) / "catalog_cache"
+
+    def _build_preview() -> dict:
+        xml_bytes = fetch_catalog_entry_xml(entry, cache_dir=cache_dir)
+        parsed = parse_score_bytes(xml_bytes, f"{entry.title}.musicxml")
+        plan = build_preview_plan(
+            parsed,
+            overlays=[],
+            hands="both",
+            apply_overlays=False,
+            genre_profile=entry.genre_profile,
+        )
+        return {
+            "catalogId": entry.id,
+            "title": entry.title,
+            "composer": entry.composer,
+            "keySignature": entry.key_signature or parsed.key_signature,
+            "timeSignature": parsed.time_signature,
+            "tempoBpm": round(parsed.tempo_bpm, 1),
+            "measureCount": parsed.measure_count,
+            "durationSec": round(plan.duration_sec, 3),
+            "measureTimings": [mt.to_dict() for mt in plan.measure_timings],
+            "musicXml": xml_bytes.decode("utf-8", errors="replace"),
+            "notes": [
+                {
+                    "midi": int(n.midi),
+                    "onsetSec": round(n.onset_sec, 4),
+                    "offsetSec": round(n.offset_sec, 4),
+                    "velocity": round(n.velocity, 1),
+                }
+                for n in plan.notes
+            ],
+            "pedals": [
+                {
+                    "onsetSec": round(p.onset_sec, 4),
+                    "offsetSec": round(p.offset_sec, 4),
+                    "depth": round(p.depth, 2),
+                }
+                for p in plan.pedals
+            ],
+        }
+
+    try:
+        payload = await asyncio.to_thread(_build_preview)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Unable to preview catalog score: {exc}") from exc
+
+    if len(_CATALOG_PREVIEW_CACHE) >= 32:
+        _CATALOG_PREVIEW_CACHE.pop(next(iter(_CATALOG_PREVIEW_CACHE)))
+    _CATALOG_PREVIEW_CACHE[entry.id] = payload
+    return payload
+
+
 class CatalogImportRequest(BaseModel):
     catalogId: str
 
 
+class CatalogImportUrlRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=2000)
+    title: str = ""
+    composer: str = ""
+    genreProfile: str = "classical"
+
+
 @app.post("/api/catalog/import")
 async def catalog_import(req: CatalogImportRequest):
-    from services.mir_worker.catalog import get_catalog_entry
+    from services.mir_worker.catalog import fetch_catalog_entry_xml, get_catalog_entry
     from services.mir_worker.score_refiner import judge_sheet_quality
 
     entry = get_catalog_entry(req.catalogId)
     if entry is None:
         raise HTTPException(status_code=404, detail="Catalog entry not found")
 
+    cache_dir = Path(config.musix_data_dir) / "catalog_cache"
+
     def _build_and_parse():
-        xml_bytes = entry.builder()
+        xml_bytes = fetch_catalog_entry_xml(entry, cache_dir=cache_dir)
         parsed = parse_score_bytes(xml_bytes, f"{entry.title}.musicxml")
         quality = judge_sheet_quality(parsed)
         return xml_bytes, parsed, quality
 
-    xml_bytes, parsed, quality = await asyncio.to_thread(_build_and_parse)
+    try:
+        xml_bytes, parsed, quality = await asyncio.to_thread(_build_and_parse)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Unable to import catalog score: {exc}") from exc
 
     factory = get_session_factory()
     async with factory() as session:
@@ -1811,6 +2565,95 @@ async def catalog_import(req: CatalogImportRequest):
                 work_id=work_id,
                 label=entry.edition_label,
                 source_type="catalog",
+                measure_count=parsed.measure_count,
+                key_signature=entry.key_signature or parsed.key_signature,
+                time_signature=parsed.time_signature,
+                tempo_bpm=parsed.tempo_bpm,
+                has_dynamics=len(parsed.dynamics) > 0,
+                has_pedal_markings=len(parsed.pedal_marks) > 0,
+                qa_score=parsed.qa_score,
+                qa_issues_json=json.dumps([i.to_dict() for i in parsed.qa_issues]),
+                pitch_contour_hash=parsed.pitch_contour_hash,
+                storage_key=xml_key,
+            )
+            session.add(edition)
+            await session.commit()
+            session.expire_all()
+            reloaded_work = (
+                await session.execute(select(WorkRow).where(WorkRow.id == work_id))
+            ).scalar_one()
+            reloaded_ed = (
+                await session.execute(select(EditionRow).where(EditionRow.id == edition_id))
+            ).scalar_one()
+    except Exception:
+        await asyncio.to_thread(storage.delete_key, xml_key)
+        raise
+
+    return {
+        "work": serialize_work(reloaded_work),
+        "edition": serialize_edition(reloaded_ed),
+        "quality": quality,
+        "alreadyImported": False,
+    }
+
+
+@app.post("/api/catalog/import-url")
+async def catalog_import_url(req: CatalogImportUrlRequest):
+    """Import any public HTTPS .mxl / .musicxml / .xml sheet music URL (OpenScore, GitHub, PDMX, etc.)."""
+    from services.mir_worker.catalog import fetch_remote_musicxml_url
+    from services.mir_worker.score_refiner import judge_sheet_quality
+
+    def _fetch_and_parse():
+        xml_bytes, filename = fetch_remote_musicxml_url(req.url)
+        parsed = parse_score_bytes(xml_bytes, filename)
+        quality = judge_sheet_quality(parsed)
+        return xml_bytes, filename, parsed, quality
+
+    try:
+        xml_bytes, filename, parsed, quality = await asyncio.to_thread(_fetch_and_parse)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to download or parse score URL: {exc}") from exc
+
+    clean_title = req.title.strip() or (
+        parsed.title if parsed.title and parsed.title != Path(filename).stem else Path(filename).stem.replace("_", " ").strip()
+    )
+    clean_composer = req.composer.strip() or parsed.composer or "Public Domain"
+    clean_genre = (
+        req.genreProfile
+        if req.genreProfile in ("classical", "pop_acg", "jazz", "contemporary")
+        else "classical"
+    )
+
+    work_id = f"work-{uuid.uuid4().hex[:10]}"
+    edition_id = f"ed-{uuid.uuid4().hex[:10]}"
+    xml_key = f"sheets/{work_id}/{edition_id}/canonical.musicxml"
+
+    await asyncio.to_thread(
+        storage.put_bytes,
+        xml_key,
+        xml_bytes,
+        "application/vnd.recordare.musicxml+xml",
+    )
+
+    factory = get_session_factory()
+    try:
+        async with factory() as session:
+            work = WorkRow(
+                id=work_id,
+                title=clean_title,
+                composer=clean_composer,
+                genre_profile=clean_genre,
+                difficulty="Imported",
+            )
+            session.add(work)
+
+            edition = EditionRow(
+                id=edition_id,
+                work_id=work_id,
+                label="Web URL Import",
+                source_type="url_import",
                 measure_count=parsed.measure_count,
                 key_signature=parsed.key_signature,
                 time_signature=parsed.time_signature,
@@ -1942,6 +2785,328 @@ async def ask_music_assistant(req: MusicAssistantRequest):
         )
 
     return await asyncio.to_thread(_run_assistant)
+
+
+class MusicAgentRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=2000)
+    editionIds: list[str] = Field(default_factory=list, max_length=4)
+    measureStart: int | None = Field(default=None, ge=0, le=999)
+    measureEnd: int | None = Field(default=None, ge=0, le=999)
+    sessionId: str | None = Field(default=None, max_length=64)
+    includeQualityJudge: bool = False
+    history: list[dict] = Field(default_factory=list, max_length=12)
+    useByok: bool = True
+    maxToolRounds: int = Field(default=5, ge=1, le=8)
+
+
+@app.post("/api/ai/agent")
+async def run_studio_music_agent(req: MusicAgentRequest):
+    """Multi-turn tool-calling Music Studio Agent powered by the user's BYOK LLM / CLI Bridge with local fallback."""
+    from services.mir_worker.music_agent import (
+        LoadedEditionContext,
+        MusicAgentHooks,
+        run_music_agent,
+    )
+
+    clean_question = req.question.strip()
+    if not clean_question:
+        raise HTTPException(status_code=422, detail="Question must not be empty.")
+    if (
+        req.measureStart is not None
+        and req.measureEnd is not None
+        and req.measureEnd < req.measureStart
+    ):
+        raise HTTPException(
+            status_code=422, detail="measureEnd must be greater than or equal to measureStart."
+        )
+    if any(len(eid) > 64 for eid in req.editionIds):
+        raise HTTPException(status_code=422, detail="Invalid edition ID length.")
+
+    ed_ids = list(dict.fromkeys([eid.strip() for eid in req.editionIds if eid.strip()]))[:4]
+    factory = get_session_factory()
+
+    async def _load_edition(edition_id: str) -> LoadedEditionContext | None:
+        async with factory() as session:
+            ed = await session.get(EditionRow, edition_id)
+            if not ed:
+                return None
+            work = await session.get(WorkRow, ed.work_id)
+            if not work:
+                return None
+            try:
+                xml_bytes = await asyncio.to_thread(storage.get_bytes, ed.storage_key)
+            except Exception:
+                return None
+            ov_list = serialize_edition(ed)["overlays"]
+            cache_key = (ed.id, ed.storage_key)
+            parsed = _ASSISTANT_SCORE_CACHE.get(cache_key)
+            if parsed is not None:
+                _ASSISTANT_SCORE_CACHE.move_to_end(cache_key)
+            else:
+                try:
+                    parsed = await asyncio.to_thread(parse_score_bytes, xml_bytes, f"{ed.id}.musicxml")
+                except Exception:
+                    return None
+                _ASSISTANT_SCORE_CACHE[cache_key] = parsed
+                while len(_ASSISTANT_SCORE_CACHE) > _ASSISTANT_SCORE_CACHE_MAX:
+                    _ASSISTANT_SCORE_CACHE.popitem(last=False)
+            return LoadedEditionContext(
+                edition_id=ed.id,
+                work_id=work.id,
+                work_title=work.title,
+                composer=work.composer,
+                edition_label=ed.label,
+                genre_profile=work.genre_profile,
+                score=parsed,  # type: ignore[arg-type]
+                xml_bytes=xml_bytes,
+                overlays=ov_list,
+            )
+
+    async def _list_works_hook() -> list[dict]:
+        async with factory() as session:
+            rows = (
+                await session.execute(select(WorkRow).order_by(desc(WorkRow.created_at)))
+            ).scalars().all()
+            return [serialize_work(w) for w in rows]
+
+    async def _load_session_hook(sess_id: str | None, edition_id: str | None) -> dict | None:
+        async with factory() as session:
+            row: PracticeSessionRow | None = None
+            if sess_id:
+                row = await session.get(PracticeSessionRow, sess_id)
+            elif edition_id:
+                row = (
+                    await session.execute(
+                        select(PracticeSessionRow)
+                        .where(PracticeSessionRow.edition_id == edition_id)
+                        .order_by(desc(PracticeSessionRow.created_at))
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+            if row and row.report_json:
+                try:
+                    return json.loads(row.report_json)
+                except Exception:
+                    return None
+            return None
+
+    async def _list_sessions_hook(edition_id: str | None) -> list[dict]:
+        async with factory() as session:
+            stmt = select(PracticeSessionRow).order_by(desc(PracticeSessionRow.created_at))
+            if edition_id:
+                stmt = stmt.where(PracticeSessionRow.edition_id == edition_id)
+            rows = (await session.execute(stmt.limit(30))).scalars().all()
+            out = []
+            for r in rows:
+                rep = json.loads(r.report_json)
+                out.append(
+                    {
+                        "id": r.id,
+                        "editionId": r.edition_id,
+                        "workTitle": rep.get("workTitle", "Untitled"),
+                        "overallScore": r.overall_score,
+                        "scores": rep.get("scores", {}),
+                        "createdAt": r.created_at.isoformat(),
+                    }
+                )
+            return out
+
+    async def _auto_annotate_hook(edition_id: str, genre_profile: str | None) -> dict:
+        return await auto_annotate_sheet_edition(
+            edition_id,
+            AutoAnnotateRequest(genreProfile=genre_profile) if genre_profile else None,
+        )
+
+    async def _save_overlay_hook(
+        edition_id: str, layer_type: str, name: str, items: list[dict]
+    ) -> dict:
+        async with factory() as session:
+            ed = await session.get(EditionRow, edition_id)
+            if not ed:
+                raise ValueError(f"Edition '{edition_id}' not found.")
+            existing_ovs = (
+                await session.execute(
+                    select(OverlayRow).where(
+                        OverlayRow.edition_id == edition_id,
+                        OverlayRow.layer_type == layer_type,
+                        OverlayRow.source == "ai_agent",
+                        OverlayRow.name == name,
+                    )
+                )
+            ).scalars().all()
+            for old_ov in existing_ovs:
+                await session.delete(old_ov)
+            ov = OverlayRow(
+                id=f"ov-{uuid.uuid4().hex[:10]}",
+                edition_id=edition_id,
+                layer_type=layer_type,
+                name=name[:255],
+                source="ai_agent",
+                visible=True,
+                items_json=json.dumps(items),
+            )
+            session.add(ov)
+            await session.commit()
+            await session.refresh(ov)
+            return serialize_overlay(ov)
+
+    attached_editions: list[LoadedEditionContext] = []
+    for eid in ed_ids:
+        loaded = await _load_edition(eid)
+        if loaded is not None:
+            attached_editions.append(loaded)
+
+    session_report = (
+        await _load_session_hook(req.sessionId, ed_ids[0] if ed_ids else None)
+        if req.sessionId
+        else None
+    )
+
+    async def _manage_overlay_hook(overlay_id: str, action: str) -> dict:
+        async with factory() as session:
+            ov = await session.get(OverlayRow, overlay_id)
+            if not ov:
+                raise ValueError(f"Overlay '{overlay_id}' not found.")
+            ed_id = ov.edition_id
+            if action == "delete":
+                await session.delete(ov)
+                await session.commit()
+                return {"deleted": True, "editionId": ed_id}
+            if action == "toggle_visibility":
+                ov.visible = not ov.visible
+            elif action in ("accept_all", "reject_all"):
+                target_status = "accepted" if action == "accept_all" else "rejected"
+                items = json.loads(ov.items_json or "[]")
+                for it in items:
+                    if (it.get("status") or "proposed") == "proposed":
+                        it["status"] = target_status
+                ov.items_json = json.dumps(items)
+            await session.commit()
+            await session.refresh(ov)
+            return serialize_overlay(ov)
+
+    async def _create_edition_hook(
+        title: str, composer: str, edition_label: str, genre_profile: str, xml_bytes: bytes
+    ) -> dict:
+        parsed = await asyncio.to_thread(parse_score_bytes, xml_bytes, f"{title}.musicxml")
+        work_id = f"work-{uuid.uuid4().hex[:10]}"
+        edition_id = f"ed-{uuid.uuid4().hex[:10]}"
+        storage_key = f"sheets/{work_id}/{edition_id}/canonical.musicxml"
+        await asyncio.to_thread(
+            storage.put_bytes,
+            storage_key,
+            xml_bytes,
+            "application/vnd.recordare.musicxml+xml",
+        )
+        try:
+            async with factory() as session:
+                work = WorkRow(
+                    id=work_id,
+                    title=title or parsed.title,
+                    composer=composer or parsed.composer,
+                    genre_profile=(
+                        genre_profile
+                        if genre_profile in ("classical", "pop_acg", "jazz", "contemporary")
+                        else "classical"
+                    ),
+                    difficulty="Concert Study",
+                )
+                session.add(work)
+                edition = EditionRow(
+                    id=edition_id,
+                    work_id=work_id,
+                    label=edition_label or "AI Engraved Edition",
+                    source_type="musicxml",
+                    measure_count=parsed.measure_count,
+                    key_signature=parsed.key_signature,
+                    time_signature=parsed.time_signature,
+                    tempo_bpm=parsed.tempo_bpm,
+                    has_dynamics=len(parsed.dynamics) > 0,
+                    has_pedal_markings=len(parsed.pedal_marks) > 0,
+                    qa_score=parsed.qa_score,
+                    qa_issues_json=json.dumps([i.to_dict() for i in parsed.qa_issues]),
+                    pitch_contour_hash=parsed.pitch_contour_hash,
+                    storage_key=storage_key,
+                )
+                session.add(edition)
+                await session.commit()
+                session.expire_all()
+                reloaded_work = (
+                    await session.execute(select(WorkRow).where(WorkRow.id == work_id))
+                ).scalar_one()
+                reloaded_ed = (
+                    await session.execute(select(EditionRow).where(EditionRow.id == edition_id))
+                ).scalar_one()
+                return {
+                    "work": serialize_work(reloaded_work),
+                    "edition": serialize_edition(reloaded_ed),
+                }
+        except Exception:
+            await asyncio.to_thread(storage.delete_key, storage_key)
+            raise
+
+    async def _manage_tags_hook(work_id: str, add: list[str], remove: list[str]) -> dict:
+        async with factory() as session:
+            reloaded = await _apply_work_tag_delta(session, work_id, add, remove, source="ai")
+            return {"work": serialize_work(reloaded)}
+
+    hooks = MusicAgentHooks(
+        list_works=_list_works_hook,
+        load_edition=_load_edition,
+        load_session=_load_session_hook,
+        list_sessions=_list_sessions_hook,
+        auto_annotate_edition=_auto_annotate_hook,
+        save_overlay=_save_overlay_hook,
+        manage_overlay=_manage_overlay_hook,
+        create_edition=_create_edition_hook,
+        manage_tags=_manage_tags_hook,
+    )
+
+    settings = load_settings_raw()
+    ai_cfg = settings.get("ai") or {}
+    base_url = str(ai_cfg.get("baseUrl") or "").strip().rstrip("/")
+    model = str(ai_cfg.get("coachModel") or "").strip()
+    api_key = str(ai_cfg.get("apiKey") or "").strip()
+    preset_id = str(ai_cfg.get("providerPreset") or "gemini").strip().lower()
+    protocol = "anthropic" if preset_id == "anthropic" else "openai_compat"
+    needs_key = preset_id in ("gemini", "anthropic", "openai", "openrouter")
+    can_use_llm = bool(req.useByok and base_url and model and (not needs_key or api_key))
+
+    llm_call = None
+    if can_use_llm:
+
+        async def _llm_call(proto: str, payload: dict) -> tuple[int, dict]:
+            endpoint = f"{base_url}/messages" if proto == "anthropic" else f"{base_url}/chat/completions"
+            try:
+                return await forward_ai_proxy_request(
+                    {
+                        "url": endpoint,
+                        "method": "POST",
+                        "protocol": proto,
+                        "apiKey": api_key,
+                        "payload": payload,
+                    }
+                )
+            except HTTPException as exc:
+                return exc.status_code, {"detail": exc.detail}
+
+        llm_call = _llm_call
+
+    return await run_music_agent(
+        question=clean_question,
+        attached_editions=attached_editions,
+        hooks=hooks,
+        llm_call=llm_call,
+        protocol=protocol,
+        model=model,
+        measure_start=req.measureStart,
+        measure_end=req.measureEnd,
+        session_id=req.sessionId,
+        session_report=session_report,
+        include_quality_judge=req.includeQualityJudge,
+        history=req.history,
+        max_tool_rounds=req.maxToolRounds,
+    )
 
 
 

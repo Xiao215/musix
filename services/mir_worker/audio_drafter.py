@@ -2,26 +2,32 @@ from __future__ import annotations
 
 import math
 import statistics
+import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass
 
+import numpy as np
 from music21 import (
+    articulations,
     chord,
     clef,
     dynamics,
     expressions,
     key,
+    layout,
     metadata,
     meter,
     note,
     pitch,
     stream,
     tempo,
+    tie,
 )
 from music21.musicxml import m21ToXml
 
 from .audio_transcriber import transcribe_audio_bytes, transcribe_midi_bytes
-from .models import PerformedNote
+from .models import PerformedNote, PerformedPedal
+from .neural_transcriber import transcribe_audio_neural
 from .score_parser import parse_score_bytes
 from .score_refiner import _norm_to_dynamic, _normalize_velocity, judge_sheet_quality
 
@@ -38,51 +44,181 @@ class AudioDraftResult:
     diagnostics: list[str]
 
 
-def _estimate_tempo_bpm(notes: list[PerformedNote]) -> float:
-    """Estimate quarter-note BPM from inter-onset intervals folded into a natural piano tempo band."""
+def _cluster_chord_onsets(
+    notes: list[PerformedNote], tol_sec: float = 0.065
+) -> list[tuple[float, float]]:
+    """Collapse simultaneous chord notes into (onset_sec, total_weight) impulses."""
+    if not notes:
+        return []
+    ordered = sorted(notes, key=lambda n: n.onset_sec)
+    clusters: list[list[PerformedNote]] = [[ordered[0]]]
+    for n in ordered[1:]:
+        if n.onset_sec - clusters[-1][0].onset_sec <= tol_sec:
+            clusters[-1].append(n)
+        else:
+            clusters.append([n])
+    out: list[tuple[float, float]] = []
+    for grp in clusters:
+        t_mean = statistics.median(x.onset_sec for x in grp)
+        w = sum((x.velocity / 127.0) * (1.4 if x.midi < 56 else 1.0) for x in grp)
+        out.append((t_mean, w))
+    return out
+
+
+def _estimate_local_bpm_from_clusters(
+    clusters: list[tuple[float, float]],
+    prior_center: float = 94.0,
+) -> float:
+    """Estimate quarter-note BPM from a slice of chord clusters via rubato-immune local IOI pairs."""
+    if len(clusters) < 3:
+        return prior_center
+
+    pairs: list[tuple[float, float]] = []
+    n_c = len(clusters)
+    for i in range(n_c):
+        ti, wi = clusters[i]
+        for j in range(i + 1, min(n_c, i + 7)):
+            dt = clusters[j][0] - ti
+            if dt < 0.16:
+                continue
+            if dt > 2.8:
+                break
+            wj = clusters[j][1]
+            step_w = 1.0 if (j - i) <= 2 else 0.55
+            pairs.append((dt, math.sqrt(wi * wj) * step_w))
+
+    if not pairs:
+        return prior_center
+
+    best_bpm = prior_center
+    best_score = -1e9
+    bpm_scores: dict[int, float] = {}
+    for bpm in range(56, 156):
+        beat = 60.0 / bpm
+        score = 0.0
+        for dt, w in pairs:
+            q = dt / beat
+            nearest_half = round(q * 2.0) / 2.0
+            if nearest_half < 0.5 or nearest_half > 4.0:
+                continue
+            err = abs(q - nearest_half)
+            if err <= 0.11:
+                fit = math.exp(-0.5 * (err / 0.055) ** 2)
+                is_whole = abs(nearest_half - round(nearest_half)) < 1e-6
+                mult_bonus = (
+                    1.35
+                    if nearest_half == 1.0
+                    else (1.15 if nearest_half in (0.5, 2.0) else (0.95 if is_whole else 0.72))
+                )
+                score += w * fit * mult_bonus
+        prior = math.exp(-0.5 * (math.log2(bpm / prior_center) / 0.42) ** 2)
+        total = score * (0.74 + 0.26 * prior)
+        bpm_scores[bpm] = total
+        if total > best_score:
+            best_score = total
+            best_bpm = float(bpm)
+
+    # Disambiguate half-time octave errors (e.g. 57 BPM vs 114 BPM in 3/4 waltzes or rubato)
+    if best_bpm < 68.0:
+        doubled = int(round(best_bpm * 2.0))
+        best_2x = max(
+            ((b, bpm_scores.get(b, -1e9)) for b in range(max(56, doubled - 3), min(155, doubled + 4))),
+            key=lambda x: x[1],
+            default=(doubled, -1e9),
+        )
+        if best_2x[1] >= best_score * 0.84:
+            best_bpm = float(best_2x[0])
+
+    return float(max(52.0, min(168.0, round(best_bpm))))
+
+
+def _build_tempo_segments(
+    notes: list[PerformedNote],
+    pedals: list[PerformedPedal] | None = None,
+) -> tuple[float, float, list[tuple[float, float]]]:
+    """Detect initial BPM, t0, and any genuine multi-section tempo changes across the recording.
+
+    Returns (initial_bpm, t0, segments) where each segment is (start_sec, bpm).
+    Only introduces a new tempo segment when a window shifts consistently by >= 8% BPM,
+    keeping steady pieces single-tempo while honoring real intro->main tempo shifts.
+    """
     if len(notes) < 3:
-        return 96.0
-    onsets = sorted(n.onset_sec for n in notes)
-    chord_onsets: list[float] = [onsets[0]]
-    for t in onsets[1:]:
-        if t - chord_onsets[-1] > 0.055:
-            chord_onsets.append(t)
+        t0 = min((n.onset_sec for n in notes), default=0.0)
+        return 96.0, t0, [(t0, 96.0)]
 
-    if len(chord_onsets) < 3:
-        return 96.0
+    clusters = _cluster_chord_onsets(notes)
+    if len(clusters) < 3:
+        return 96.0, clusters[0][0], [(clusters[0][0], 96.0)]
 
-    iois = [chord_onsets[i + 1] - chord_onsets[i] for i in range(len(chord_onsets) - 1)]
-    valid_iois = [d for d in iois if 0.14 <= d <= 1.8]
-    if not valid_iois:
-        return 96.0
+    t0 = clusters[0][0]
+    t_end = clusters[-1][0]
+    total_span = t_end - t0
 
-    folded: list[float] = []
-    for d in valid_iois:
-        x = d
-        while x < 0.36:
-            x *= 2.0
-        while x > 0.98:
-            x *= 0.5
-        folded.append(x)
+    # Short recordings (< 32s): estimate one clean tempo across the whole excerpt
+    if total_span < 32.0 or len(clusters) < 28:
+        bpm = _estimate_local_bpm_from_clusters(clusters)
+        return bpm, t0, [(t0, bpm)]
 
-    bins: dict[int, list[float]] = defaultdict(list)
-    for x in folded:
-        b = int(round(x / 0.025))
-        bins[b].append(x)
-    best_bin = max(
-        bins.keys(),
-        key=lambda b: len(bins[b]) + 0.5 * len(bins.get(b - 1, [])) + 0.5 * len(bins.get(b + 1, [])),
-    )
-    cluster = bins[best_bin] + bins.get(best_bin - 1, []) + bins.get(best_bin + 1, [])
-    beat_sec = statistics.median(cluster) if cluster else statistics.median(folded)
-    bpm = round(60.0 / max(0.32, min(1.2, beat_sec)))
-    return float(max(52, min(168, bpm)))
+    # Evaluate local tempo in ~18-second windows stepping every 12 seconds
+    win_sec = 20.0
+    step_sec = 12.0
+    win_estimates: list[tuple[float, float]] = []
+    cur_t = t0
+    while cur_t < t_end - 6.0:
+        w_clusters = [c for c in clusters if cur_t <= c[0] < cur_t + win_sec]
+        if len(w_clusters) >= 8:
+            est = _estimate_local_bpm_from_clusters(w_clusters)
+            win_estimates.append((cur_t, est))
+        cur_t += step_sec
+
+    if not win_estimates:
+        bpm = _estimate_local_bpm_from_clusters(clusters)
+        return bpm, t0, [(t0, bpm)]
+
+    # Smooth out single-window glitches with a 3-point median, preserving real section steps
+    smoothed: list[tuple[float, float]] = []
+    for i, (wt, wb) in enumerate(win_estimates):
+        if i == 0:
+            smoothed.append((wt, wb))
+        elif i == len(win_estimates) - 1:
+            smoothed.append((wt, wb))
+        else:
+            med = statistics.median([win_estimates[i - 1][1], wb, win_estimates[i + 1][1]])
+            smoothed.append((wt, float(round(med))))
+
+    initial_bpm = smoothed[0][1]
+    segments: list[tuple[float, float]] = [(t0, initial_bpm)]
+    for wt, wb in smoothed[1:]:
+        prev_bpm = segments[-1][1]
+        # Avoid false 2x/0.5x jumps; accept genuine musical tempo shifts (8%..38%)
+        ratio = wb / max(1.0, prev_bpm)
+        if (1.08 <= ratio <= 1.38) or (0.72 <= ratio <= 0.92):
+            segments.append((wt, wb))
+
+    return initial_bpm, t0, segments
+
+
+def _estimate_tempo_and_phase(
+    notes: list[PerformedNote], pedals: list[PerformedPedal] | None = None
+) -> tuple[float, float]:
+    """Return initial quarter-note BPM and start time t0."""
+    bpm, t0, _ = _build_tempo_segments(notes, pedals=pedals)
+    return bpm, t0
+
+
+def _estimate_tempo_bpm(notes: list[PerformedNote]) -> float:
+    """Backward-compatible wrapper returning estimated quarter-note BPM."""
+    bpm, _ = _estimate_tempo_and_phase(notes)
+    return bpm
 
 
 def _estimate_time_signature(
-    notes: list[PerformedNote], beat_sec: float, hint: str | None = None
+    notes: list[PerformedNote],
+    beat_sec: float,
+    hint: str | None = None,
+    pedals: list[PerformedPedal] | None = None,
 ) -> tuple[str, int]:
-    """Detect 3/4 waltz vs 4/4 common meter via downbeat bass/velocity periodicity."""
+    """Detect 3/4 waltz vs 4/4 common meter via downbeat bass/pedal/velocity periodicity."""
     if hint in ("3/4", "4/4", "6/8"):
         beats = 3 if hint == "3/4" else (4 if hint == "4/4" else 3)
         return hint, beats
@@ -91,30 +227,89 @@ def _estimate_time_signature(
         return "4/4", 4
 
     t0 = min(n.onset_sec for n in notes)
-    beat_energy: dict[int, float] = defaultdict(float)
-    for n in notes:
-        b_idx = int(round((n.onset_sec - t0) / max(0.2, beat_sec)))
-        bass_weight = 2.0 if n.midi < 55 else 1.0
-        beat_energy[b_idx] += (n.velocity / 127.0) * bass_weight
+    # Inspect the first ~45 seconds at the initial tempo so later tempo changes don't alias meter
+    early_notes = [n for n in notes if n.onset_sec <= t0 + 48.0]
+    if len(early_notes) < 12:
+        early_notes = notes
+    early_pedals = [p for p in (pedals or []) if p.onset_sec <= t0 + 48.0]
 
-    max_b = max(beat_energy.keys()) if beat_energy else 0
+    by_beat: dict[int, list[PerformedNote]] = defaultdict(list)
+    for n in early_notes:
+        b_idx = int(round((n.onset_sec - t0) / max(0.2, beat_sec)))
+        by_beat[b_idx].append(n)
+
+    max_b = max(by_beat.keys()) if by_beat else 0
     if max_b < 8:
         return "4/4", 4
 
-    score_3 = sum(beat_energy.get(b, 0.0) for b in range(0, max_b + 1, 3)) / max(
-        1, (max_b // 3) + 1
-    )
-    score_4 = sum(beat_energy.get(b, 0.0) for b in range(0, max_b + 1, 4)) / max(
-        1, (max_b // 4) + 1
-    )
+    # Score downbeat periodicity via harmonic novelty, bass-register drops, and syncopated pedals
+    beat_down: dict[int, float] = defaultdict(float)
+    prev_bass: int | None = None
+    prev_lh_pcs: set[int] = set()
+    for b in range(max_b + 1):
+        grp = by_beat.get(b)
+        if grp:
+            lo = min(x.midi for x in grp)
+            lh_pcs = {x.midi % 12 for x in grp if x.midi < 68}
+            if lh_pcs and prev_lh_pcs:
+                overlap = len(lh_pcs & prev_lh_pcs) / max(1, len(lh_pcs | prev_lh_pcs))
+                novelty = 1.0 - overlap
+                if novelty >= 0.65:
+                    beat_down[b] += 1.6 * novelty
+            if lh_pcs:
+                prev_lh_pcs = lh_pcs
+            if lo < 60:
+                if prev_bass is None or lo <= prev_bass - 3:
+                    beat_down[b] += 2.6 + max(0.0, (60 - lo) * 0.08)
+                elif lo != prev_bass:
+                    beat_down[b] += 0.9
+                prev_bass = lo
 
-    if score_3 > score_4 * 1.12:
+    for p in early_pedals:
+        if p.offset_sec - p.onset_sec >= 0.45:
+            # Syncopated legato pedal depression (~120ms after chord) belongs to that beat
+            b_idx = max(0, int(round((p.onset_sec - 0.12 - t0) / max(0.2, beat_sec))))
+            beat_down[b_idx] += 2.2
+
+    def _period_contrast(period: int) -> float:
+        vals = [
+            sum(beat_down.get(b, 0.0) for b in range(ph, max_b + 1, period))
+            / max(1, (max_b - ph) // period + 1)
+            for ph in range(period)
+        ]
+        pk = max(vals)
+        others = (sum(vals) - pk) / max(1, period - 1)
+        return pk - others
+
+    c3 = _period_contrast(3)
+    c4 = _period_contrast(4)
+
+    if c3 > max(0.25, c4 * 1.15):
         return "3/4", 3
     return "4/4", 4
 
 
 def _estimate_key_signature(notes: list[PerformedNote]) -> key.Key:
-    """Use Krumhansl-Schmuckler pitch-class profile analysis for musical enharmonic spelling."""
+    """Use Krumhansl-Schmuckler pitch-class profile analysis and simplify theoretical 7-accidental keys.
+
+    Also resolves parallel major/minor modulations (e.g., opening in G major and modulating to G minor
+    in the B-section) by checking whether the opening section overwhelmingly establishes the parallel mode.
+    """
+    canonical_enharmonics = {
+        ("C#", "major"): ("D-", "major"),
+        ("A#", "minor"): ("B-", "minor"),
+        ("C-", "major"): ("B", "major"),
+        ("A-", "minor"): ("G#", "minor"),
+        ("D#", "minor"): ("E-", "minor"),
+    }
+
+    def _normalize_key(k_in: key.Key) -> key.Key:
+        pair = (k_in.tonic.name, k_in.mode)
+        if pair in canonical_enharmonics:
+            new_tonic, new_mode = canonical_enharmonics[pair]
+            return key.Key(new_tonic, new_mode)
+        return k_in
+
     s = stream.Stream()
     for n in notes:
         dur = max(0.25, min(4.0, n.offset_sec - n.onset_sec))
@@ -122,27 +317,59 @@ def _estimate_key_signature(notes: list[PerformedNote]) -> key.Key:
     try:
         analyzed = s.analyze("key")
         if isinstance(analyzed, key.Key):
-            return analyzed
+            chosen = analyzed
+            # If the piece is long enough to modulate, check if the opening ~28% strongly establishes
+            # the parallel major/minor key (same tonic pitch class, much higher correlation).
+            if len(notes) >= 40:
+                t0 = min(n.onset_sec for n in notes)
+                t1 = max(n.offset_sec for n in notes)
+                span = max(1.0, t1 - t0)
+                if span >= 35.0:
+                    cutoff = t0 + min(35.0, span * 0.28)
+                    open_notes = [n for n in notes if n.onset_sec <= cutoff]
+                    if len(open_notes) >= 24:
+                        s_open = stream.Stream()
+                        for n in open_notes:
+                            dur = max(0.25, min(4.0, n.offset_sec - n.onset_sec))
+                            s_open.append(note.Note(n.midi, quarterLength=dur))
+                        k_open = s_open.analyze("key")
+                        if (
+                            isinstance(k_open, key.Key)
+                            and k_open.tonic.pitchClass == analyzed.tonic.pitchClass
+                            and k_open.mode != analyzed.mode
+                            and k_open.correlationCoefficient >= 0.85
+                            and k_open.correlationCoefficient > analyzed.correlationCoefficient + 0.05
+                        ):
+                            chosen = k_open
+            return _normalize_key(chosen)
     except Exception:
         pass
     return key.Key("C")
 
 
 def _spell_pitch_for_key(midi_val: int, k_obj: key.Key) -> pitch.Pitch:
-    """Return a music21 Pitch with exact MIDI equality and enharmonic spelling matching k_obj."""
+    """Return a music21 Pitch with exact MIDI equality and musical enharmonic spelling for k_obj."""
     scale_pcs = {p.pitchClass: p.name for p in k_obj.pitches}
     octave = (midi_val // 12) - 1
     pc = midi_val % 12
     if pc in scale_pcs:
         p_name = scale_pcs[pc]
     else:
-        use_flats = k_obj.sharps < 0
+        # In 1-flat (F maj / D min) and 2-flat (Bb maj / G min) keys, the harmonic-minor leading tone
+        # of the relative minor (C# in Dm, F# in Gm) is conventionally spelled with a sharp, not a flat.
+        rel_minor_pc = (
+            k_obj.tonic.pitchClass if k_obj.mode == "minor" else (k_obj.tonic.pitchClass - 3) % 12
+        )
+        leading_tone_pc = (rel_minor_pc - 1) % 12
+        if k_obj.sharps in (-1, -2) and pc == leading_tone_pc:
+            use_flats = False
+        else:
+            use_flats = k_obj.sharps < 0
         sharp_names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
         flat_names = ["C", "D-", "D", "E-", "E", "F", "G-", "G", "A-", "A", "B-", "B"]
         p_name = (flat_names if use_flats else sharp_names)[pc]
 
     p = pitch.Pitch(f"{p_name}{octave}")
-    # Guarantee exact MIDI pitch even for boundary enharmonics like B#3 (MIDI 60) or C-4 (MIDI 59)
     while p.midi > midi_val:
         p.octave = (p.octave or octave) - 1
     while p.midi < midi_val:
@@ -153,59 +380,173 @@ def _spell_pitch_for_key(midi_val: int, k_obj: key.Key) -> pitch.Pitch:
 def _split_hands_continuity(
     quantized_events: list[tuple[float, float, int, float]],
 ) -> tuple[list[tuple[float, float, int, float]], list[tuple[float, float, int, float]]]:
-    """Assign each note to RH or LH using chord-aware register continuity around C4 (MIDI 60)."""
+    """Assign each note/chord to RH or LH using 1-octave hand span & dual-hand proximity continuity.
+
+    Keeps playable single-hand octaves (e.g. [D2+D3], [C2+C3]) and compact accompaniment triads
+    (e.g. [D4+F4+A4]) intact in the anatomically closer hand rather than slicing them across staves.
+    """
     by_onset: dict[float, list[tuple[float, float, int, float]]] = defaultdict(list)
     for ev in quantized_events:
         by_onset[ev[0]].append(ev)
 
     rh: list[tuple[float, float, int, float]] = []
     lh: list[tuple[float, float, int, float]] = []
-    split_point = 60.0
+    lh_anchor = 53.0  # F3 nominal LH center
+    rh_anchor = 72.0  # C5 nominal RH center
+    last_lh_pitches: set[int] = set()
+    last_rh_pitches: set[int] = set()
+    last_lh_onset = -99.0
+    last_rh_onset = -99.0
 
-    for onset in sorted(by_onset.keys()):
+    sorted_onsets = sorted(by_onset.keys())
+    onset_max_pitch = {o: max(x[2] for x in by_onset[o]) for o in sorted_onsets}
+    onset_min_pitch = {o: min(x[2] for x in by_onset[o]) for o in sorted_onsets}
+
+    for o_idx, onset in enumerate(sorted_onsets):
         group = sorted(by_onset[onset], key=lambda x: x[2])
-        if len(group) == 1:
-            ev = group[0]
-            if ev[2] >= split_point:
-                rh.append(ev)
-                split_point = 0.85 * split_point + 0.15 * min(64.0, max(56.0, ev[2] - 5.0))
+        lo_m = group[0][2]
+        hi_m = group[-1][2]
+        span = hi_m - lo_m
+        max_gap = max((group[i][2] - group[i - 1][2] for i in range(1, len(group))), default=0)
+
+        # Look at local ±2.0 beat context: is the left hand busy in the bass (< Bb3/58), or free in upper register?
+        has_active_bass = False
+        local_hi = hi_m
+        j = o_idx
+        while j >= 0 and onset - sorted_onsets[j] <= 2.0:
+            oj = sorted_onsets[j]
+            if onset_min_pitch[oj] < 58:
+                has_active_bass = True
+            if onset - oj <= 1.5 and onset_max_pitch[oj] > local_hi:
+                local_hi = onset_max_pitch[oj]
+            j -= 1
+        j = o_idx + 1
+        while j < len(sorted_onsets) and sorted_onsets[j] - onset <= 2.0:
+            oj = sorted_onsets[j]
+            if onset_min_pitch[oj] < 58:
+                has_active_bass = True
+            if oj - onset <= 1.5 and onset_max_pitch[oj] > local_hi:
+                local_hi = onset_max_pitch[oj]
+            j += 1
+
+        # Gentle relaxation of anchors toward nominal keyboard centers so idle hands don't stay stuck
+        lh_anchor = 0.94 * lh_anchor + 0.06 * (64.0 if not has_active_bass and lo_m >= 60 else 54.0)
+        rh_anchor = 0.94 * rh_anchor + 0.06 * 72.0
+
+        # A span <= 12 semitones (up to one octave) is comfortably playable by ONE hand unless:
+        # 1) wide split between bass & treble, OR
+        # 2) high-register two-hand texture (e.g. music-box / treble-clef LH melody under a RH ostinato
+        #    where the lower note + surrounding RH figure exceeds a playable hand span while LH has no bass).
+        upper_continues_rh = (
+            onset - last_rh_onset <= 1.5
+            and bool(last_rh_pitches)
+            and (hi_m in last_rh_pitches or min(abs(hi_m - p) for p in last_rh_pitches) <= 3)
+        )
+        high_register_two_hand = (
+            not has_active_bass
+            and len(group) >= 2
+            and lo_m >= 58
+            and hi_m >= 72
+            and (
+                (max_gap >= 6 and (local_hi - lo_m) >= 11)
+                or (max_gap >= 5 and upper_continues_rh and (local_hi - lo_m) >= 8)
+                or (len(group) >= 3 and span >= 10 and max_gap >= 5 and hi_m >= 84)
+            )
+        )
+        needs_two_hands = (
+            span > 12
+            or (len(group) >= 3 and max_gap >= 9 and hi_m >= 67 and lo_m < 58)
+            or high_register_two_hand
+        )
+
+        if not needs_two_hands:
+            center = sum(x[2] for x in group) / len(group)
+            grp_pitches = {x[2] for x in group}
+            if hi_m <= 57:
+                # Strictly below A3 -> always left hand (keeps bass octaves like [C2+C3]/[D2+D3] in bass clef)
+                to_rh = False
+            elif lo_m >= 74:
+                # Strictly above D5 -> always right hand
+                to_rh = True
             else:
-                lh.append(ev)
-                split_point = 0.85 * split_point + 0.15 * min(64.0, max(56.0, ev[2] + 5.0))
+                # Compare ergonomic proximity to current LH vs RH positions + repeated-chord hand affinity
+                lh_repeat = (
+                    -4.5
+                    if (onset - last_lh_onset <= 3.0 and last_lh_pitches and len(grp_pitches & last_lh_pitches) / len(grp_pitches) >= 0.6)
+                    else 0.0
+                )
+                rh_repeat = (
+                    -4.5
+                    if (onset - last_rh_onset <= 3.0 and last_rh_pitches and len(grp_pitches & last_rh_pitches) / len(grp_pitches) >= 0.6)
+                    else 0.0
+                )
+                lh_cost = abs(center - lh_anchor) + max(0.0, center - 67.0) * 0.9 + lh_repeat
+                rh_cost = abs(center - rh_anchor) + max(0.0, 61.0 - center) * 1.1 + rh_repeat
+                to_rh = rh_cost < lh_cost
+
+            if to_rh:
+                rh.extend(group)
+                rh_anchor = 0.55 * rh_anchor + 0.45 * max(64.0, min(88.0, center))
+                last_rh_pitches = grp_pitches
+                last_rh_onset = onset
+            else:
+                lh.extend(group)
+                lh_max_anchor = 76.0 if not has_active_bass else 65.0
+                lh_anchor = 0.55 * lh_anchor + 0.45 * max(40.0, min(lh_max_anchor, center))
+                last_lh_pitches = grp_pitches
+                last_lh_onset = onset
         else:
-            span = group[-1][2] - group[0][2]
-            if span > 12:
-                best_cut = 1
-                best_score = -999.0
-                for cut in range(1, len(group)):
-                    gap = group[cut][2] - group[cut - 1][2]
-                    mid = 0.5 * (group[cut][2] + group[cut - 1][2])
-                    s_val = gap - 0.35 * abs(mid - split_point)
-                    if s_val > best_score:
-                        best_score = s_val
-                        best_cut = cut
-                lh.extend(group[:best_cut])
-                rh.extend(group[best_cut:])
-            else:
-                for ev in group:
-                    if ev[2] >= split_point:
-                        rh.append(ev)
-                    else:
-                        lh.append(ev)
+            best_cut = 1
+            best_score = -1e9
+            high_lh_thresh = 78 if not has_active_bass else 72
+            for cut in range(1, len(group)):
+                lh_sub = group[:cut]
+                rh_sub = group[cut:]
+                gap = rh_sub[0][2] - lh_sub[-1][2]
+                lh_c = sum(x[2] for x in lh_sub) / len(lh_sub)
+                rh_c = sum(x[2] for x in rh_sub) / len(rh_sub)
+                lh_span = lh_sub[-1][2] - lh_sub[0][2]
+                rh_span = rh_sub[-1][2] - rh_sub[0][2]
+                span_pen = (16.0 if lh_span > 12 else 0.0) + (16.0 if rh_span > 12 else 0.0)
+                low_rh_pen = 14.0 if rh_sub[0][2] < 55 else 0.0
+                high_lh_pen = 10.0 if lh_sub[-1][2] > high_lh_thresh else 0.0
+                s_val = (
+                    gap * 1.45
+                    - 0.24 * abs(lh_c - lh_anchor)
+                    - 0.24 * abs(rh_c - rh_anchor)
+                    - span_pen
+                    - low_rh_pen
+                    - high_lh_pen
+                )
+                if s_val > best_score:
+                    best_score = s_val
+                    best_cut = cut
+            lh_part_g = group[:best_cut]
+            rh_part_g = group[best_cut:]
+            lh.extend(lh_part_g)
+            rh.extend(rh_part_g)
+            lh_c = sum(x[2] for x in lh_part_g) / len(lh_part_g)
+            rh_c = sum(x[2] for x in rh_part_g) / len(rh_part_g)
+            lh_max_anchor = 76.0 if not has_active_bass else 65.0
+            lh_anchor = 0.55 * lh_anchor + 0.45 * max(40.0, min(lh_max_anchor, lh_c))
+            rh_anchor = 0.55 * rh_anchor + 0.45 * max(64.0, min(88.0, rh_c))
+            last_lh_pitches = {x[2] for x in lh_part_g}
+            last_rh_pitches = {x[2] for x in rh_part_g}
+            last_lh_onset = onset
+            last_rh_onset = onset
 
     return rh, lh
 
 
 def _select_playable_chord_pitches(
-    slot_items: list[tuple[float, int, float]],
+    slot_items: list[tuple[float, int, float, str | None]],
     is_right_hand: bool,
     max_voices: int = 4,
     max_span: int = 12,
 ) -> list[int]:
     """Select up to max_voices simultaneous notes within a human-playable single-hand span (<=12 semitones)."""
-    # Deduplicate by MIDI, keeping highest velocity for each pitch
     best_vel_by_midi: dict[int, float] = {}
-    for _, mv, vel in slot_items:
+    for _, mv, vel, _ in slot_items:
         if mv not in best_vel_by_midi or vel > best_vel_by_midi[mv]:
             best_vel_by_midi[mv] = vel
 
@@ -213,14 +554,12 @@ def _select_playable_chord_pitches(
     if len(midis) <= 1:
         return midis
 
-    # Anchor on the highest prominent melody note (RH) or loudest pitch cluster (LH)
     if is_right_hand:
         max_v = max(best_vel_by_midi.values())
         prominent = [m for m in midis if best_vel_by_midi[m] >= max_v * 0.55]
         anchor = max(prominent) if prominent else midis[-1]
         in_span = [m for m in midis if 0 <= (anchor - m) <= max_span]
     else:
-        # Pick the 12-semitone window with highest total velocity weight (drops isolated low sub-harmonic ghosts!)
         best_window: list[int] = [midis[0]]
         best_weight = -1.0
         for lo in midis:
@@ -234,26 +573,151 @@ def _select_playable_chord_pitches(
     if len(in_span) <= max_voices:
         return in_span
 
-    # Always retain lowest & highest notes in the playable cluster + loudest inner notes
     lo_n, hi_n = in_span[0], in_span[-1]
     inner = sorted(in_span[1:-1], key=lambda m: best_vel_by_midi[m], reverse=True)
     return sorted([lo_n, *inner[: max_voices - 2], hi_n])
 
 
+def _decompose_clean_durations(total_q: float) -> list[float]:
+    """Split any quarterLength (e.g. 2.5 or 3.5) into a minimal list of valid tied notation values."""
+    valid = [4.0, 3.0, 2.0, 1.5, 1.0, 0.75, 0.5, 0.25]
+    rem = round(total_q * 4.0) / 4.0
+    parts: list[float] = []
+    for _ in range(4):
+        if rem < 0.24:
+            break
+        pick = next((v for v in valid if v <= rem + 1e-4), 0.25)
+        parts.append(pick)
+        rem = round((rem - pick) * 4.0) / 4.0
+    return parts or [0.25]
+
+
+def _expand_cross_bar_ties(
+    hand_events: list[tuple[float, float, int, float]],
+    beats_per_bar: int,
+    measure_count: int,
+    pedal_bars: set[int] | None = None,
+) -> list[tuple[float, float, int, float, str | None]]:
+    """Split sustained notes/chords that ring across barlines into tied bar-aligned segments."""
+    if not hand_events:
+        return []
+
+    # Unify release durations across simultaneous chord tones so tied chords keep all voices intact
+    by_onset_raw: dict[float, list[tuple[float, float, int, float]]] = defaultdict(list)
+    for ev in hand_events:
+        by_onset_raw[ev[0]].append(ev)
+
+    unified_events: list[tuple[float, float, int, float]] = []
+    for onset_q in sorted(by_onset_raw.keys()):
+        grp = by_onset_raw[onset_q]
+        if len(grp) >= 2:
+            max_dur = max(x[1] for x in grp)
+            for o_q, d_q, mv, vel in grp:
+                eff_d = max_dur if d_q >= max_dur * 0.55 else d_q
+                unified_events.append((o_q, eff_d, mv, vel))
+        else:
+            unified_events.extend(grp)
+
+    unique_onsets = sorted(by_onset_raw.keys())
+    max_total_q = float(measure_count * beats_per_bar)
+    out: list[tuple[float, float, int, float, str | None]] = []
+
+    for onset_q, dur_q, mv, vel in unified_events:
+        if onset_q >= max_total_q:
+            continue
+        next_attack = None
+        for uo in unique_onsets:
+            if uo > onset_q + 0.01:
+                next_attack = uo
+                break
+        eff_end = min(max_total_q, onset_q + dur_q)
+        if next_attack is not None:
+            eff_end = min(eff_end, next_attack)
+            # Legato/pedal slot fill: if a sustained note reaches >= 62% of the way to the next attack
+            # (within 2 bars), extend it cleanly to the next attack so we never leave fake gap rests!
+            gap_to_next = next_attack - onset_q
+            if gap_to_next <= beats_per_bar * 2 and (eff_end - onset_q) >= gap_to_next * 0.62:
+                eff_end = min(max_total_q, next_attack)
+        eff_dur = max(0.25, eff_end - onset_q)
+
+        cur = onset_q
+        rem = eff_dur
+        segments: list[tuple[float, float]] = []
+        while rem > 0.24 and cur < max_total_q - 0.01:
+            bar_idx = int(cur // beats_per_bar)
+            bar_end = float((bar_idx + 1) * beats_per_bar)
+            take = min(rem, bar_end - cur)
+            if take >= 0.25:
+                segments.append((cur, take))
+            cur = bar_end
+            rem -= take
+
+        if not segments:
+            continue
+        if len(segments) == 1:
+            out.append((segments[0][0], segments[0][1], mv, vel, None))
+        else:
+            for s_idx, (seg_start, seg_dur) in enumerate(segments):
+                t_type = (
+                    "start"
+                    if s_idx == 0
+                    else ("stop" if s_idx == len(segments) - 1 else "continue")
+                )
+                out.append((seg_start, seg_dur, mv, vel, t_type))
+    return out
+
+
+def _append_pitched_element(
+    m_obj: stream.Measure,
+    spelled: list[pitch.Pitch],
+    unique_midis: list[int],
+    dur_q: float,
+    tie_by_midi: dict[int, str],
+    staccato: bool = False,
+    accent: bool = False,
+    arpeggio: bool = False,
+) -> None:
+    """Append a single Note or Chord with ties and expressive articulations onto a music21 Measure."""
+    if len(spelled) == 1:
+        el: note.Note | chord.Chord = note.Note(spelled[0], quarterLength=dur_q)
+        tt = tie_by_midi.get(unique_midis[0])
+        if tt:
+            el.tie = tie.Tie(tt)
+    else:
+        el = chord.Chord(spelled, quarterLength=dur_q)
+        for n_sub, mv in zip(el.notes, unique_midis, strict=False):
+            tt = tie_by_midi.get(mv)
+            if tt:
+                n_sub.tie = tie.Tie(tt)
+        if arpeggio and len(spelled) >= 3:
+            el.expressions.append(expressions.ArpeggioMark("normal"))
+
+    if staccato and not any(t in ("start", "continue", "stop") for t in tie_by_midi.values()):
+        el.articulations.append(articulations.Staccato())
+    if accent and not any(t in ("continue", "stop") for t in tie_by_midi.values()):
+        el.articulations.append(articulations.Accent())
+
+    m_obj.append(el)
+
+
 def _fill_measure_part(
-    events: list[tuple[float, float, int, float]],
+    events: list[tuple[float, float, int, float, str | None]],
     measure_start_q: float,
     beats_per_bar: int,
     k_obj: key.Key,
     m_obj: stream.Measure,
     is_right_hand: bool = True,
+    is_pedaled_bar: bool = False,
+    staccato_onsets: set[float] | None = None,
+    accent_onsets: set[float] | None = None,
+    arpeggio_onsets: set[float] | None = None,
 ) -> int:
-    """Pack quantized onset events cleanly into a single music21 Measure with rests and playable chords."""
-    by_local_onset: dict[float, list[tuple[float, int, float]]] = defaultdict(list)
-    for onset_q, dur_q, midi_val, vel in events:
+    """Pack quantized onset events cleanly into a single music21 Measure with proper ties & legato durations."""
+    by_local_onset: dict[float, list[tuple[float, int, float, str | None]]] = defaultdict(list)
+    for onset_q, dur_q, midi_val, vel, tie_type in events:
         local_q = round((onset_q - measure_start_q) * 4.0) / 4.0
         if 0.0 <= local_q < beats_per_bar:
-            by_local_onset[local_q].append((dur_q, midi_val, vel))
+            by_local_onset[local_q].append((dur_q, midi_val, vel, tie_type))
 
     if not by_local_onset:
         m_obj.append(note.Rest(quarterLength=float(beats_per_bar)))
@@ -266,41 +730,745 @@ def _fill_measure_part(
     for idx, loc in enumerate(sorted_onsets):
         if loc > cursor + 1e-4:
             gap = round((loc - cursor) * 4.0) / 4.0
-            if gap > 0:
-                m_obj.append(note.Rest(quarterLength=gap))
-                cursor = loc
+            for r_part in _decompose_clean_durations(gap):
+                m_obj.append(note.Rest(quarterLength=r_part))
+            cursor = loc
 
         next_loc = (
             sorted_onsets[idx + 1] if idx + 1 < len(sorted_onsets) else float(beats_per_bar)
         )
         max_slot = max(0.25, round((next_loc - cursor) * 4.0) / 4.0)
         slot_items = by_local_onset[loc]
-        desired_dur = statistics.median([d for d, _, _ in slot_items])
-        allowed_durs = [4.0, 3.0, 2.0, 1.5, 1.0, 0.5, 0.25]
-        chosen_dur = min(
-            (d for d in allowed_durs if d <= max_slot + 1e-4),
-            key=lambda d: abs(d - desired_dur),
-            default=min(max_slot, 0.25),
-        )
-        chosen_dur = max(0.25, min(max_slot, chosen_dur))
+        desired_dur = statistics.median([d for d, _, _, _ in slot_items])
+        tie_types = {tt for _, _, _, tt in slot_items if tt}
+        ties_out = bool(tie_types & {"start", "continue"})
+
+        # Decide target duration:
+        # 1. If tying across the barline, ALWAYS fill the entire remaining slot to the barline (no broken ties!)
+        # 2. If pedaled or legato (desired >= 45% of max_slot and max_slot <= 2.0), fill max_slot cleanly
+        #    so we avoid artificial tiny finger-lift rests between chords/melody notes!
+        if ties_out:
+            target_dur = max_slot
+        elif (is_pedaled_bar and desired_dur >= max_slot * 0.35) or (
+            max_slot <= 2.0 and desired_dur >= max_slot * 0.48
+        ):
+            target_dur = max_slot
+        else:
+            allowed_durs = [4.0, 3.0, 2.0, 1.5, 1.0, 0.5, 0.25]
+            target_dur = min(
+                (d for d in allowed_durs if d <= max_slot + 1e-4),
+                key=lambda d: abs(d - desired_dur),
+                default=min(max_slot, 0.5),
+            )
+        # Never notate a quick finger-lift on an 8th-aligned slot with >= 0.5q room as a 16th + awkward dotted-8th rest
+        if target_dur < 0.5 and max_slot >= 0.5 and abs((loc * 2.0) - round(loc * 2.0)) < 1e-3:
+            target_dur = 0.5
+        target_dur = max(0.25, min(max_slot, target_dur))
 
         unique_midis = _select_playable_chord_pitches(
             slot_items, is_right_hand=is_right_hand, max_voices=4, max_span=12
         )
+        raw_tie_by_midi: dict[int, str] = {}
+        for _, mv, _, tt in slot_items:
+            if tt:
+                raw_tie_by_midi[mv] = tt
+
         spelled = [_spell_pitch_for_key(mv, k_obj) for mv in unique_midis]
-        if len(spelled) == 1:
-            m_obj.append(note.Note(spelled[0], quarterLength=chosen_dur))
+        dur_parts = _decompose_clean_durations(target_dur)
+        abs_onset_q = round((measure_start_q + loc) * 4.0) / 4.0
+        has_stacc = (
+            not is_pedaled_bar
+            and target_dur <= 1.0
+            and bool(staccato_onsets)
+            and abs_onset_q in staccato_onsets
+        )
+        has_acc = bool(accent_onsets) and abs_onset_q in accent_onsets
+        has_arp = len(spelled) >= 3 and bool(arpeggio_onsets) and abs_onset_q in arpeggio_onsets
+
+        if len(dur_parts) == 1:
+            # Strip invalid outgoing tie if we didn't actually reach the barline
+            reaches_barline = (cursor + dur_parts[0]) >= (beats_per_bar - 1e-4)
+            eff_ties: dict[int, str] = {}
+            for mv, tt in raw_tie_by_midi.items():
+                if tt in ("start", "continue") and not reaches_barline:
+                    if tt == "continue":
+                        eff_ties[mv] = "stop"
+                else:
+                    eff_ties[mv] = tt
+            _append_pitched_element(
+                m_obj,
+                spelled,
+                unique_midis,
+                dur_parts[0],
+                eff_ties,
+                staccato=has_stacc,
+                accent=has_acc,
+                arpeggio=has_arp,
+            )
         else:
-            m_obj.append(chord.Chord(spelled, quarterLength=chosen_dur))
+            # Compound slot (e.g. 2.5q -> 2.0q tied to 0.5q) with clean internal + boundary ties!
+            reaches_barline = (cursor + sum(dur_parts)) >= (beats_per_bar - 1e-4)
+            for p_idx, part_q in enumerate(dur_parts):
+                sub_ties: dict[int, str] = {}
+                for mv in unique_midis:
+                    orig_t = raw_tie_by_midi.get(mv)
+                    if p_idx == 0:
+                        sub_ties[mv] = "continue" if orig_t in ("stop", "continue") else "start"
+                    elif p_idx == len(dur_parts) - 1:
+                        if orig_t in ("start", "continue") and reaches_barline:
+                            sub_ties[mv] = "continue"
+                        else:
+                            sub_ties[mv] = "stop"
+                    else:
+                        sub_ties[mv] = "continue"
+                _append_pitched_element(
+                    m_obj,
+                    spelled,
+                    unique_midis,
+                    part_q,
+                    sub_ties,
+                    staccato=False,
+                    accent=has_acc if p_idx == 0 else False,
+                    arpeggio=has_arp if p_idx == 0 else False,
+                )
+
         notes_written += len(spelled)
-        cursor = round((cursor + chosen_dur) * 4.0) / 4.0
+        cursor = round((cursor + sum(dur_parts)) * 4.0) / 4.0
 
     if cursor < beats_per_bar - 1e-4:
         rem = round((beats_per_bar - cursor) * 4.0) / 4.0
-        if rem > 0:
-            m_obj.append(note.Rest(quarterLength=rem))
+        for r_part in _decompose_clean_durations(rem):
+            m_obj.append(note.Rest(quarterLength=r_part))
 
     return notes_written
+
+
+def _track_beats_and_downbeats_dp(
+    attack_groups: list[list[PerformedNote]],
+    group_times: list[float],
+    tempo_segments: list[tuple[float, float]],
+    beats_per_bar: int,
+    pedals: list[PerformedPedal] | None = None,
+    fps: float = 100.0,
+) -> list[float]:
+    """Joint Beat & Downbeat Dynamic Programming tracker (Ellis 2007 + Krebs 2013 metrical states).
+
+    Tracks rubato beats directly on symbolic piano note onsets with syncopated-pedal attribution
+    and bass-register harmonic downbeat salience so expressive rubato never drifts off barlines.
+    """
+    if len(attack_groups) < 6 or not group_times:
+        return []
+
+    t_start = group_times[0]
+    t_end = max(n.offset_sec for grp in attack_groups for n in grp)
+    if (t_end - t_start) < 2.5:
+        return []
+
+    n_frames = int(math.ceil((t_end - t_start + 2.0) * fps))
+    if n_frames > 45000:
+        # Cap frame rate on very long (>7 min) recordings to keep DP sub-second
+        fps = 50.0
+        n_frames = int(math.ceil((t_end - t_start + 2.0) * fps))
+
+    # Syncopated legato pedaling: attribute each pedal depression to the chord struck just before it
+    pedal_boost = [0.0] * len(attack_groups)
+    for p in pedals or []:
+        if p.offset_sec - p.onset_sec < 0.35:
+            continue
+        best_i: int | None = None
+        best_dist = 999.0
+        for i, ct in enumerate(group_times):
+            dt = p.onset_sec - ct
+            if -0.08 <= dt <= 0.30 and abs(dt) < best_dist:
+                best_dist = abs(dt)
+                best_i = i
+        if best_i is not None:
+            pedal_boost[best_i] = max(pedal_boost[best_i], 1.0)
+
+    init_bpm = tempo_segments[0][1] if tempo_segments else 96.0
+    tau_frames = np.full(n_frames, (60.0 / max(45.0, init_bpm)) * fps, dtype=np.float64)
+    for seg_t, seg_bpm in tempo_segments:
+        f_idx = max(0, int(round((seg_t - t_start) * fps)))
+        if f_idx < n_frames:
+            tau_frames[f_idx:] = (60.0 / max(45.0, seg_bpm)) * fps
+
+    onset_sal = np.zeros(n_frames, dtype=np.float64)
+    downbeat_sal = np.zeros(n_frames, dtype=np.float64)
+    sigma_f = 0.018 * fps
+    rad = int(math.ceil(3.0 * sigma_f))
+    kernel = np.exp(-0.5 * (np.arange(-rad, rad + 1) / sigma_f) ** 2)
+
+    for i, grp in enumerate(attack_groups):
+        ct = group_times[i]
+        idx = int(round((ct - t_start) * fps))
+        if 0 <= idx < n_frames:
+            min_midi = min(x.midi for x in grp)
+            prev_min = min(x.midi for x in attack_groups[i - 1]) if i > 0 else 72
+            has_bass = min_midi < 60  # Below Middle C (C4)
+            has_deep_bass = min_midi < 53
+            bass_drop = has_bass and (min_midi <= prev_min - 4)
+            vel_sum = sum(x.velocity / 127.0 for x in grp)
+            prev_gap = (ct - group_times[i - 1]) if i > 0 else 4.0
+            reentry = 1.0 if prev_gap >= 1.35 else 0.0
+
+            w_onset = 1.2 + 0.45 * min(3.0, vel_sum) + (0.6 if has_bass else 0.0)
+            w_down = (
+                (1.4 if has_bass else 0.0)
+                + (0.7 if has_deep_bass else 0.0)
+                + (1.4 if bass_drop else 0.0)
+                + 2.2 * pedal_boost[i]
+                + 2.0 * reentry
+            )
+            lo = max(0, idx - rad)
+            hi = min(n_frames, idx + rad + 1)
+            k_sl = kernel[(lo - (idx - rad)) : (hi - (idx - rad))]
+            onset_sal[lo:hi] = np.maximum(onset_sal[lo:hi], w_onset * k_sl)
+            downbeat_sal[lo:hi] = np.maximum(downbeat_sal[lo:hi], w_down * k_sl)
+
+    pos = onset_sal[onset_sal > 0.2]
+    p80 = float(np.percentile(pos, 80)) if len(pos) > 0 else 1.0
+    if p80 > 0:
+        onset_sal = np.clip(onset_sal / p80 * 2.2, 0.0, 4.2)
+
+    # Gentle empty-space penalty prevents hallucinating phantom beats inside rubato quarter notes
+    beat_score = np.where(onset_sal > 0.25, onset_sal, -0.75)
+
+    m_states = max(2, beats_per_bar)
+    state_score = np.tile(beat_score, (m_states, 1))
+    state_score[0] += downbeat_sal * 1.45
+    if m_states == 4:
+        state_score[2] += downbeat_sal * 0.22
+
+    dp = np.full((m_states, n_frames), -1e12, dtype=np.float64)
+    back = np.full((m_states, n_frames), -1, dtype=np.int32)
+    dp[0, 0] = state_score[0, 0] + 10.0
+
+    # Precompute prefix sum of attack group frames so DP can distinguish a genuine rubato beat
+    # (0 or 1 interior attack) from mistakenly stretching 1 beat across >=2 interior 8th-note attacks.
+    attack_counts = np.zeros(n_frames + 1, dtype=np.int32)
+    for ct in group_times:
+        idx = int(round((ct - t_start) * fps))
+        if 0 <= idx < n_frames:
+            attack_counts[idx + 1] += 1
+    cum_attacks = np.cumsum(attack_counts)
+
+    # Asymmetric tempo elasticity: human pianists stretch beats for expressive rubato (up to 1.68*tau),
+    # but rarely compress a beat by >18% (< 0.82*tau) — resisting sudden speed-ups prevents DP from
+    # jumping onto 16th-note ornaments or syncopated off-beats and creating spurious dotted-8th artifacts.
+    for t in range(1, n_frames):
+        tau = tau_frames[t]
+        d_min = max(10, int(round(tau * 0.82)))
+        d_max = int(round(tau * 1.68))
+        hi = t - d_min
+        if hi < 0:
+            continue
+        lo = max(0, t - d_max)
+        ds = np.arange(t - lo, t - hi - 1, -1, dtype=np.float64)
+        log_r = np.log(ds / tau)
+        tight = np.where(ds < tau, 46.0, 16.0)
+        pen = -tight * (log_r**2)
+        # Penalize stretching > 1.20*tau across >= 2 interior attacks (e.g. cramming 3 even 8ths into 1 beat)
+        margin = max(4, int(round(0.14 * tau)))
+        prev_idxs = np.arange(lo, hi + 1, dtype=np.int32)
+        hi_inner = np.maximum(0, t - margin)
+        lo_inner = np.minimum(n_frames, prev_idxs + margin + 1)
+        interior = np.maximum(0, cum_attacks[hi_inner] - cum_attacks[lo_inner])
+        pen -= np.where((ds > 1.20 * tau) & (interior >= 2), 5.5 * (interior - 1), 0.0)
+        for m in range(m_states):
+            cand = dp[(m - 1) % m_states, lo : hi + 1] + pen
+            br = int(np.argmax(cand))
+            dp[m, t] = state_score[m, t] + cand[br]
+            back[m, t] = lo + br
+
+    last_f = min(n_frames - 1, int(round((group_times[-1] - t_start) * fps)))
+    tau_end = tau_frames[last_f]
+    win_lo = max(0, last_f - int(round(tau_end * 0.5)))
+    win_hi = min(n_frames, last_f + int(round(tau_end * 1.5)))
+    sub = dp[:, win_lo:win_hi]
+    if sub.size == 0:
+        return []
+    bf = int(np.argmax(sub))
+    cm = bf // sub.shape[1]
+    ct_f = win_lo + (bf % sub.shape[1])
+
+    beats_out: list[float] = []
+    while ct_f >= 0:
+        beats_out.append(t_start + ct_f / fps)
+        ct_f = int(back[cm, ct_f])
+        cm = (cm - 1) % m_states
+    beats_out.reverse()
+    return beats_out
+
+
+def _sec_to_beat_coord(sec: float, beats: list[float], fallback_beat_sec: float) -> float:
+    """Piecewise-linearly warp wall-clock seconds into continuous beat coordinates."""
+    if not beats:
+        return 0.0
+    if sec <= beats[0]:
+        return max(0.0, (sec - beats[0]) / max(0.15, fallback_beat_sec))
+    if sec >= beats[-1]:
+        tail_dt = (beats[-1] - beats[-2]) if len(beats) >= 2 else fallback_beat_sec
+        return (len(beats) - 1) + (sec - beats[-1]) / max(0.15, tail_dt)
+    lo, hi = 0, len(beats) - 1
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if beats[mid] <= sec:
+            lo = mid
+        else:
+            hi = mid
+    return lo + (sec - beats[lo]) / max(1e-4, beats[hi] - beats[lo])
+
+
+def _derive_section_tempos(
+    beats: list[float],
+    beats_per_bar: int,
+    fallback_bpm: float,
+) -> tuple[float, dict[int, float]]:
+    """Derive stable opening BPM and genuine section tempo changes from tracked beats."""
+    n_bars = max(0, (len(beats) - 1) // beats_per_bar)
+    if n_bars < 2:
+        return round(fallback_bpm), {}
+
+    bar_bpms: list[float] = []
+    for b_idx in range(n_bars):
+        dt = beats[(b_idx + 1) * beats_per_bar] - beats[b_idx * beats_per_bar]
+        if dt > 0.4:
+            bar_bpms.append((60.0 * beats_per_bar) / dt)
+        else:
+            bar_bpms.append(fallback_bpm)
+
+    # Opening tempo from the first 4–8 bars (captures intro tempo accurately without later bleed)
+    intro_slice = bar_bpms[: min(8, len(bar_bpms))]
+    initial_bpm = float(max(52.0, min(168.0, round(statistics.median(intro_slice)))))
+
+    tempo_changes: dict[int, float] = {}
+    if len(bar_bpms) < 12:
+        return initial_bpm, tempo_changes
+
+    # Check 4-bar blocks for sustained >= 11% section tempo shifts (e.g., intro 98 -> main 112 BPM)
+    cur_bpm = initial_bpm
+    block = 4
+    for start_bar in range(block, len(bar_bpms) - block + 1, block):
+        blk_med = float(round(statistics.median(bar_bpms[start_bar : start_bar + block])))
+        # Confirm next block also holds the shifted tempo so a single ritardando bar never triggers a mark
+        if start_bar + block * 2 <= len(bar_bpms):
+            nxt_med = float(
+                round(statistics.median(bar_bpms[start_bar + block : start_bar + block * 2]))
+            )
+            if abs(nxt_med - blk_med) > 0.09 * blk_med:
+                continue
+        ratio = blk_med / max(1.0, cur_bpm)
+        if (1.10 <= ratio <= 1.38) or (0.72 <= ratio <= 0.90):
+            tempo_changes[start_bar + 1] = float(max(52.0, min(168.0, blk_med)))
+            cur_bpm = tempo_changes[start_bar + 1]
+
+    return initial_bpm, tempo_changes
+
+
+def _quantize_notes_adaptive(
+    notes: list[PerformedNote],
+    t0: float,
+    tempo_segments: list[tuple[float, float]],
+    beats_per_bar: int,
+    pedals: list[PerformedPedal] | None = None,
+) -> tuple[
+    list[tuple[float, float, int, float]],
+    float,
+    dict[int, float],
+    list[float],
+]:
+    """Quantize notes using Joint Beat/Downbeat DP warping, local 8th/16th grid, and pedal-extended sustain.
+
+    Returns:
+      - quantized events: (onset_q, dur_q, midi, vel)
+      - refined initial BPM
+      - tempo_changes_by_bar: {bar_num: bpm}
+      - tracked beat timestamps (seconds)
+    """
+    ordered = sorted(notes, key=lambda n: (n.onset_sec, n.midi))
+
+    # Group simultaneous & rolled chord attacks (within 68ms of group start, or ascending roll <=42ms/step up to 115ms)
+    attack_groups: list[list[PerformedNote]] = []
+    for n in ordered:
+        if attack_groups:
+            grp = attack_groups[-1]
+            dt_start = n.onset_sec - grp[0].onset_sec
+            dt_prev = n.onset_sec - grp[-1].onset_sec
+            is_rolled_step = (
+                dt_start <= 0.115
+                and dt_prev <= 0.042
+                and n.midi > grp[-1].midi
+                and (n.midi - grp[-1].midi) <= 12
+            )
+            if dt_start <= 0.068 or is_rolled_step:
+                grp.append(n)
+                continue
+        attack_groups.append([n])
+    group_times = [statistics.median(x.onset_sec for x in grp) for grp in attack_groups]
+
+    init_bpm = tempo_segments[0][1] if tempo_segments else 96.0
+    fallback_beat_sec = 60.0 / max(45.0, init_bpm)
+
+    beats = _track_beats_and_downbeats_dp(
+        attack_groups, group_times, tempo_segments, beats_per_bar, pedals=pedals
+    )
+
+    if len(beats) >= 4:
+        refined_bpm, tempo_changes_by_bar = _derive_section_tempos(beats, beats_per_bar, init_bpm)
+        raw_group_beats = [_sec_to_beat_coord(gt, beats, fallback_beat_sec) for gt in group_times]
+    else:
+        refined_bpm = init_bpm
+        tempo_changes_by_bar = {}
+        raw_group_beats = [max(0.0, (gt - t0) / fallback_beat_sec) for gt in group_times]
+
+    # Pre-detect genuine rapid 16th-note runs requiring BOTH warped beat interval AND wall-clock speed
+    # (prevents steady 8th-note passages from ever collapsing into false 16th-note syncopation during rubato).
+    def _seg_beat_sec(sec: float) -> float:
+        b_val = init_bpm
+        for st, sb in tempo_segments:
+            if sec >= st - 0.01:
+                b_val = sb
+            else:
+                break
+        return 60.0 / max(45.0, b_val)
+
+    is_fast_run = [False] * len(raw_group_beats)
+    for i in range(len(raw_group_beats)):
+        fast_neighbors = 0
+        for j in range(max(0, i - 2), min(len(raw_group_beats) - 1, i + 2)):
+            dq = raw_group_beats[j + 1] - raw_group_beats[j]
+            dt_wall = group_times[j + 1] - group_times[j]
+            local_b_sec = _seg_beat_sec(group_times[j])
+            if 0.14 <= dq <= 0.37 and 0.10 * local_b_sec <= dt_wall <= 0.38 * local_b_sec:
+                fast_neighbors += 1
+        if fast_neighbors >= 2:
+            is_fast_run[i] = True
+
+    active_pedals = [p for p in (pedals or []) if p.offset_sec - p.onset_sec >= 0.35]
+    max_sustain_q = float(beats_per_bar * 2)
+    quantized: list[tuple[float, float, int, float]] = []
+
+    for g_idx, grp in enumerate(attack_groups):
+        grid = 4.0 if is_fast_run[g_idx] else 2.0
+        raw_q = max(0.0, raw_group_beats[g_idx])
+        snapped_q = round(raw_q * grid) / grid
+
+        for n in grp:
+            # Piano physics: an active damper pedal sustains the note acoustically until pedal lift
+            # (clipped at the next attack in the same hand during _expand_cross_bar_ties).
+            acoustic_off = n.offset_sec
+            for p in active_pedals:
+                if (p.onset_sec - 0.30) <= n.onset_sec <= (p.offset_sec - 0.12):
+                    if p.offset_sec > acoustic_off:
+                        acoustic_off = p.offset_sec
+                    break
+            if len(beats) >= 4:
+                end_q = _sec_to_beat_coord(acoustic_off, beats, fallback_beat_sec)
+            else:
+                end_q = max(0.0, (acoustic_off - t0) / fallback_beat_sec)
+            raw_dur_q = max(0.25, end_q - raw_q)
+            dur_q = max(1.0 / grid, min(max_sustain_q, round(raw_dur_q * grid) / grid))
+            quantized.append((snapped_q, dur_q, n.midi, n.velocity))
+
+    return quantized, refined_bpm, tempo_changes_by_bar, beats
+
+
+def _extract_expressive_markings(
+    notes: list[PerformedNote],
+    pedals: list[PerformedPedal],
+    tracked_beats: list[float],
+    beat_sec: float,
+    t0: float,
+    rh_raw: list[tuple[float, float, int, float]],
+    lh_raw: list[tuple[float, float, int, float]],
+    beats_per_bar: int,
+) -> tuple[set[float], set[float], set[float], set[float], set[float], set[float]]:
+    """Derive staccato, accent, and rolled-chord (arpeggio) onset sets directly from raw audio timings & velocities."""
+    long_pedals = [p for p in pedals if p.offset_sec - p.onset_sec >= 0.35]
+
+    def _is_pedaled(sec: float) -> bool:
+        return any((p.onset_sec - 0.22) <= sec <= (p.offset_sec - 0.10) for p in long_pedals)
+
+    # Map raw PerformedNotes onto (snapped_q, midi) buckets so we know true finger durations & roll spreads
+    raw_by_key: dict[tuple[float, int], list[PerformedNote]] = defaultdict(list)
+    all_vels = [n.velocity for n in notes]
+    vel_spread = (max(all_vels) - min(all_vels)) if all_vels else 0.0
+
+    for n in notes:
+        if len(tracked_beats) >= 4:
+            bq = _sec_to_beat_coord(n.onset_sec, tracked_beats, beat_sec)
+        else:
+            bq = max(0.0, (n.onset_sec - t0) / max(0.15, beat_sec))
+        sq = round(bq * 4.0) / 4.0
+        raw_by_key[(sq, n.midi)].append(n)
+
+    def _analyze_hand(
+        hand_events: list[tuple[float, float, int, float]],
+    ) -> tuple[set[float], set[float], set[float]]:
+        stacc: set[float] = set()
+        acc: set[float] = set()
+        arp: set[float] = set()
+        if not hand_events:
+            return stacc, acc, arp
+
+        by_q: dict[float, list[tuple[float, float, int, float]]] = defaultdict(list)
+        bar_vels: dict[int, list[float]] = defaultdict(list)
+        for ev in hand_events:
+            q_key = round(ev[0] * 4.0) / 4.0
+            by_q[q_key].append(ev)
+            bar_vels[int(q_key // beats_per_bar) + 1].append(ev[3])
+
+        sorted_qs = sorted(by_q.keys())
+        for idx, q_key in enumerate(sorted_qs):
+            evs = by_q[q_key]
+            slot_q = (sorted_qs[idx + 1] - q_key) if idx + 1 < len(sorted_qs) else 1.0
+            slot_sec = max(0.12, min(1.5, slot_q * beat_sec))
+
+            matched_raw: list[PerformedNote] = []
+            for _, _, mv, _ in evs:
+                # Look at exact quantized slot or +/- 0.25q neighbor for rolled chord notes
+                for dq in (0.0, -0.25, 0.25):
+                    cand = raw_by_key.get((round((q_key + dq) * 4.0) / 4.0, mv))
+                    if cand:
+                        matched_raw.extend(cand)
+                        break
+
+            if matched_raw:
+                durs = [max(0.02, r.offset_sec - r.onset_sec) for r in matched_raw]
+                med_dur = statistics.median(durs)
+                med_onset = statistics.median(r.onset_sec for r in matched_raw)
+                # Crisp detached staccato: very short raw finger release in an unpedaled moment
+                if (
+                    not _is_pedaled(med_onset)
+                    and med_dur <= min(0.14, slot_sec * 0.36)
+                    and slot_q >= 0.5
+                ):
+                    stacc.add(q_key)
+
+                # Rolled chord (arpeggiate): >=3 distinct pitches with >=26ms monotonic onset spread
+                if len({r.midi for r in matched_raw}) >= 3:
+                    by_pitch = sorted(matched_raw, key=lambda r: r.midi)
+                    spread = max(r.onset_sec for r in by_pitch) - min(r.onset_sec for r in by_pitch)
+                    if 0.026 <= spread <= 0.13 and by_pitch[-1].onset_sec > by_pitch[0].onset_sec + 0.02:
+                        arp.add(q_key)
+
+            # Expressive accent: clear velocity peak above local 3-bar neighborhood median
+            if vel_spread >= 20.0:
+                b_num = int(q_key // beats_per_bar) + 1
+                hood_vels: list[float] = []
+                for nb in (b_num - 1, b_num, b_num + 1):
+                    hood_vels.extend(bar_vels.get(nb, []))
+                local_med = statistics.median(hood_vels) if hood_vels else 65.0
+                peak_vel = max(ev[3] for ev in evs)
+                if peak_vel >= max(82.0, local_med + 17.0):
+                    acc.add(q_key)
+
+        return stacc, acc, arp
+
+    rh_s, rh_a, rh_r = _analyze_hand(rh_raw)
+    lh_s, lh_a, lh_r = _analyze_hand(lh_raw)
+    return rh_s, lh_s, rh_a, lh_a, rh_r, lh_r
+
+
+def _inject_musicxml_pedals(
+    xml_bytes: bytes,
+    pedal_spans_q: list[tuple[float, float]],
+    beats_per_bar: int,
+    measure_count: int,
+    tap_pedals_q: list[float] | None = None,
+) -> bytes:
+    """Inject authentic MusicXML <pedal> brackets (sustained) and standalone Ped. taps into the LH part."""
+    if not pedal_spans_q and not tap_pedals_q:
+        return xml_bytes
+
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return xml_bytes
+
+    parts = root.findall("part")
+    if not parts:
+        return xml_bytes
+    lh_part = parts[-1]  # Left hand / bass staff part
+
+    # First scan each LH measure's non-chord note onset positions so pedal starts/stops never create
+    # zero-width stubs on whole-note measures or dangle after the last note of a bar.
+    bar_onsets: dict[int, list[float]] = {}
+    divisions_scan = 4.0
+    for m_el in lh_part.findall("measure"):
+        attr_el = m_el.find("attributes")
+        if attr_el is not None:
+            div_el = attr_el.find("divisions")
+            if div_el is not None and div_el.text:
+                try:
+                    divisions_scan = max(1.0, float(div_el.text))
+                except ValueError:
+                    pass
+        try:
+            m_num = int(m_el.attrib.get("number", "0"))
+        except ValueError:
+            continue
+        cur_q = 0.0
+        onsets: list[float] = []
+        for ch in m_el:
+            tag = ch.tag.split("}")[-1]
+            if tag == "note" and ch.find("chord") is None:
+                onsets.append(round(cur_q * 4.0) / 4.0)
+                dur_el = ch.find("duration")
+                if dur_el is not None and dur_el.text:
+                    try:
+                        cur_q += float(dur_el.text) / divisions_scan
+                    except ValueError:
+                        pass
+        bar_onsets[m_num] = onsets
+
+    # Resolve adjusted spans first and enforce strict non-overlap + minimum real span width
+    # so MusicXML never gets nested <pedal type="start"> tags or 1-beat single-note stubs.
+    resolved_spans: list[tuple[int, float, int, float]] = []
+    max_total_q = float(measure_count * beats_per_bar)
+    for start_q, end_q in pedal_spans_q:
+        s_q = max(0.0, min(max_total_q - 0.5, start_q))
+        e_q = max(s_q + 1.0, min(max_total_q, end_q))
+        s_bar = int(s_q // beats_per_bar) + 1
+        s_loc = round((s_q - (s_bar - 1) * beats_per_bar) * 4.0) / 4.0
+        if abs(e_q % beats_per_bar) < 1e-4 and e_q > 0:
+            e_bar = int(e_q // beats_per_bar)
+            e_loc = float(beats_per_bar)
+        else:
+            e_bar = int(e_q // beats_per_bar) + 1
+            e_loc = round((e_q - (e_bar - 1) * beats_per_bar) * 4.0) / 4.0
+
+        # Never dump a pedal START after the last note onset of a measure (e.g., on a whole-note/whole-rest bar):
+        # if the span continues into the next bar, start cleanly at beat 0 of the next bar instead.
+        s_onsets = bar_onsets.get(s_bar, [0.0])
+        last_s_onset = s_onsets[-1] if s_onsets else 0.0
+        if s_loc > last_s_onset + 0.05:
+            if e_bar > s_bar and s_bar + 1 <= measure_count:
+                s_bar += 1
+                s_loc = 0.0
+            else:
+                s_loc = last_s_onset
+        else:
+            # Find the actual XML note onset >= s_loc where this <pedal start> will be emitted
+            actual_s = next((o for o in s_onsets if o >= s_loc - 0.05), last_s_onset)
+            s_loc = actual_s
+
+        # Prevent OSMD short-stub brackets: when a pedal STOP lands inside a measure with no later note onset
+        # (e.g. a single whole-note/whole-rest bar, or on the exact same onset as START), extend STOP to the
+        # right barline (beats_per_bar) so OSMD sets EndsStave=true and draws full width across the bar.
+        e_onsets = bar_onsets.get(e_bar, [0.0])
+        has_onset_at_or_after_stop = any(o >= e_loc - 0.05 and o > 0.05 for o in e_onsets)
+        if e_loc < float(beats_per_bar) - 0.05:
+            if (len(e_onsets) <= 1) or (not has_onset_at_or_after_stop) or (e_bar == s_bar and e_loc <= s_loc + 0.5):
+                e_loc = float(beats_per_bar)
+        # Also if crossing a barline and ending mid-bar in e_bar while s_bar only has 1 note (whole note/rest),
+        # extending e_loc to bar end ensures OSMD sets EndsStave=true on the outgoing system segment too.
+        if e_bar > s_bar and len(bar_onsets.get(s_bar, [0.0])) <= 1 and e_loc < float(beats_per_bar) - 0.05:
+            e_loc = float(beats_per_bar)
+
+        if not (1 <= s_bar <= measure_count and 1 <= e_bar <= measure_count):
+            continue
+
+        # Enforce strict monotonicity against the previous resolved span (no nested starts!)
+        if resolved_spans:
+            _, _, prev_eb, prev_el = resolved_spans[-1]
+            if (s_bar, s_loc) < (prev_eb, prev_el):
+                if prev_el >= float(beats_per_bar) - 0.05:
+                    s_bar = prev_eb + 1
+                    s_loc = 0.0
+                else:
+                    s_bar, s_loc = prev_eb, prev_el
+                if s_bar > measure_count:
+                    continue
+                s_onsets2 = bar_onsets.get(s_bar, [0.0])
+                s_loc = next((o for o in s_onsets2 if o >= s_loc - 0.05), s_onsets2[-1] if s_onsets2 else 0.0)
+
+        abs_s = (s_bar - 1) * beats_per_bar + s_loc
+        abs_e = (e_bar - 1) * beats_per_bar + e_loc
+        if abs_e - abs_s < 1.5 - 1e-4:
+            continue
+        resolved_spans.append((s_bar, s_loc, e_bar, e_loc))
+
+    # Index start & stop events by (measure_num, local_beat_q, p_type, with_line)
+    events_by_bar: dict[int, list[tuple[float, str, bool]]] = defaultdict(list)
+    for s_bar, s_loc, e_bar, e_loc in resolved_spans:
+        events_by_bar[s_bar].append((s_loc, "start", True))
+        events_by_bar[e_bar].append((e_loc, "stop", True))
+
+    for tap_q in tap_pedals_q or []:
+        if 0.0 <= tap_q < max_total_q - 0.5:
+            t_bar = int(tap_q // beats_per_bar) + 1
+            t_loc = round((tap_q - (t_bar - 1) * beats_per_bar) * 4.0) / 4.0
+            if 1 <= t_bar <= measure_count:
+                events_by_bar[t_bar].append((t_loc, "start", False))
+                events_by_bar[t_bar].append((min(float(beats_per_bar), t_loc + 0.5), "stop", False))
+
+    def _make_ped_direction(p_type: str, with_line: bool) -> ET.Element:
+        d_el = ET.Element("direction", {"placement": "below"})
+        dt_el = ET.SubElement(d_el, "direction-type")
+        attrs = {"type": p_type, "line": "yes" if with_line else "no"}
+        if p_type == "start":
+            attrs["sign"] = "yes"
+        elif not with_line:
+            attrs["sign"] = "no"
+        ET.SubElement(dt_el, "pedal", attrs)
+        return d_el
+
+    divisions = 4.0
+    for m_el in lh_part.findall("measure"):
+        attr_el = m_el.find("attributes")
+        if attr_el is not None:
+            div_el = attr_el.find("divisions")
+            if div_el is not None and div_el.text:
+                try:
+                    divisions = max(1.0, float(div_el.text))
+                except ValueError:
+                    pass
+        try:
+            m_num = int(m_el.attrib.get("number", "0"))
+        except ValueError:
+            continue
+        bar_evs = events_by_bar.get(m_num)
+        if not bar_evs:
+            continue
+
+        # Sort: at identical offset, emit 'stop' before 'start' (clean re-pedal!)
+        bar_evs.sort(key=lambda x: (x[0], 0 if x[1] == "stop" else 1))
+
+        # Walk children to find exact XML insertion indices corresponding to beat cursor
+        children = list(m_el)
+        cursor_q = 0.0
+        ev_idx = 0
+        new_children: list[ET.Element] = []
+        for child in children:
+            tag = child.tag.split("}")[-1]
+            if tag == "note" and child.find("chord") is None:
+                while ev_idx < len(bar_evs) and bar_evs[ev_idx][0] <= cursor_q + 0.05:
+                    new_children.append(_make_ped_direction(bar_evs[ev_idx][1], bar_evs[ev_idx][2]))
+                    ev_idx += 1
+            new_children.append(child)
+            if tag == "note" and child.find("chord") is None:
+                dur_el = child.find("duration")
+                if dur_el is not None and dur_el.text:
+                    try:
+                        cursor_q += float(dur_el.text) / divisions
+                    except ValueError:
+                        pass
+            elif tag == "barline":
+                if new_children and new_children[-1] is child:
+                    new_children.pop()
+                    while ev_idx < len(bar_evs):
+                        new_children.append(_make_ped_direction(bar_evs[ev_idx][1], bar_evs[ev_idx][2]))
+                        ev_idx += 1
+                    new_children.append(child)
+
+        while ev_idx < len(bar_evs):
+            new_children.append(_make_ped_direction(bar_evs[ev_idx][1], bar_evs[ev_idx][2]))
+            ev_idx += 1
+
+        m_el[:] = new_children
+
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
 def draft_score_from_audio(
@@ -321,45 +1489,114 @@ def draft_score_from_audio(
             f"{'span' if len(pedals) == 1 else 'spans'}."
         )
     else:
-        notes, pedals, duration_sec = transcribe_audio_bytes(raw_bytes, filename)
-        diagnostics.append(
-            f"Polyphonic audio transcriber extracted {len(notes)} note events and "
-            f"{len(pedals)} sustain pedal {'span' if len(pedals) == 1 else 'spans'}."
-        )
+        neural_res = transcribe_audio_neural(raw_bytes, filename)
+        if neural_res is not None:
+            notes, pedals, duration_sec, engine_label = neural_res
+            diagnostics.append(
+                f"{engine_label} neural transcriber extracted {len(notes)} piano notes and "
+                f"{len(pedals)} sustain pedal {'span' if len(pedals) == 1 else 'spans'}."
+            )
+        else:
+            notes, pedals, duration_sec = transcribe_audio_bytes(raw_bytes, filename)
+            diagnostics.append(
+                f"Polyphonic audio transcriber extracted {len(notes)} note events and "
+                f"{len(pedals)} sustain pedal {'span' if len(pedals) == 1 else 'spans'}."
+            )
 
     if not notes:
         raise ValueError("No pitched piano notes were detected in the uploaded audio.")
 
-    bpm = _estimate_tempo_bpm(notes)
+    bpm, t0, tempo_segments = _build_tempo_segments(notes, pedals=pedals)
     beat_sec = 60.0 / bpm
-    ts_str, beats_per_bar = _estimate_time_signature(notes, beat_sec, hint=time_signature_hint)
+    ts_str, beats_per_bar = _estimate_time_signature(
+        notes, beat_sec, hint=time_signature_hint, pedals=pedals
+    )
     k_obj = _estimate_key_signature(notes)
     diagnostics.append(f"Estimated tempo {round(bpm)} BPM, meter {ts_str}, key {k_obj.name}.")
 
-    t0 = min(n.onset_sec for n in notes)
-    quantized: list[tuple[float, float, int, float]] = []
-    for n in notes:
-        onset_q = max(0.0, round(((n.onset_sec - t0) / beat_sec) * 4.0) / 4.0)
-        dur_q = max(
-            0.25,
-            min(float(beats_per_bar), round(((n.offset_sec - n.onset_sec) / beat_sec) * 4.0) / 4.0),
-        )
-        quantized.append((onset_q, dur_q, n.midi, n.velocity))
+    quantized, bpm, tempo_changes_by_bar, tracked_beats = _quantize_notes_adaptive(
+        notes, t0, tempo_segments, beats_per_bar, pedals=pedals
+    )
+    beat_sec = 60.0 / max(45.0, bpm)
+    diagnostics[-1] = f"Estimated tempo {round(bpm)} BPM, meter {ts_str}, key {k_obj.name}."
 
     max_q = max(o + d for o, d, _, _ in quantized)
     raw_measure_count = max(1, int(math.ceil(max_q / beats_per_bar)))
-    measure_count = min(128, raw_measure_count)
-    if raw_measure_count > 128:
+    measure_count = min(200, raw_measure_count)
+    if raw_measure_count > 200:
         diagnostics.append(
-            f"Recording spanned {raw_measure_count} estimated measures; drafted the first 128 measures."
+            f"Recording spanned {raw_measure_count} estimated measures; drafted the first 200 measures."
         )
 
-    rh_events, lh_events = _split_hands_continuity(quantized)
+    # Map detected sustain pedals cleanly into beat-warped harmonic spans.
+    # Filter out <0.55s / <1.5-beat micro-blips (which neural models often trigger on loud dry staccato notes),
+    # and snap sustained brackets cleanly onto harmonic bar / half-bar boundaries.
+    pedal_bars: set[int] = set()
+    pedal_spans_q: list[tuple[float, float]] = []
+    tap_pedals_q: list[float] = []
+    max_total_q = float(measure_count * beats_per_bar)
+    half_bar_step = 2.0 if beats_per_bar == 4 else float(beats_per_bar)
+
+    def _snap_pedal_boundary(val_q: float) -> float:
+        nearest_bar = round(val_q / beats_per_bar) * beats_per_bar
+        if abs(val_q - nearest_bar) <= 0.65:
+            return float(nearest_bar)
+        nearest_half = round(val_q / half_bar_step) * half_bar_step
+        if abs(val_q - nearest_half) <= 0.55:
+            return float(nearest_half)
+        return float(round(val_q))
+
+    for ped in pedals:
+        p_dur = ped.offset_sec - ped.onset_sec
+        if p_dur < 0.55:
+            continue
+        if len(tracked_beats) >= 4:
+            s_q = _sec_to_beat_coord(ped.onset_sec, tracked_beats, beat_sec)
+            e_q = _sec_to_beat_coord(ped.offset_sec, tracked_beats, beat_sec)
+        else:
+            s_q = max(0.0, (ped.onset_sec - t0) / beat_sec)
+            e_q = max(s_q + 0.5, (ped.offset_sec - t0) / beat_sec)
+
+        if (e_q - s_q) < 1.35:
+            continue
+
+        s_q = _snap_pedal_boundary(s_q)
+        e_q = _snap_pedal_boundary(e_q)
+        if e_q <= s_q:
+            e_q = s_q + half_bar_step
+        if s_q >= max_total_q:
+            continue
+        e_q = min(max_total_q, e_q)
+        if e_q - s_q >= 1.5:
+            # Skip pedal spans that cover no sounding notes in either hand
+            has_notes_in_span = any(s_q - 0.5 <= o_q < e_q - 0.05 for o_q, _, _, _ in quantized)
+            if not has_notes_in_span:
+                continue
+            if pedal_spans_q and s_q < pedal_spans_q[-1][1]:
+                # Trim overlap cleanly so re-pedals never collide or produce tiny stubs
+                prev_s, _ = pedal_spans_q[-1]
+                if s_q - prev_s >= 1.5:
+                    pedal_spans_q[-1] = (prev_s, s_q)
+                else:
+                    # Merge closely overlapping short re-pedals into one clean span
+                    pedal_spans_q[-1] = (prev_s, max(pedal_spans_q[-1][1], e_q))
+                    continue
+            pedal_spans_q.append((s_q, e_q))
+            b_lo = int(s_q // beats_per_bar) + 1
+            b_hi = int(max(s_q, e_q - 0.01) // beats_per_bar) + 1
+            for bm in range(b_lo, min(measure_count, b_hi) + 1):
+                pedal_bars.add(bm)
+
+    rh_raw, lh_raw = _split_hands_continuity(quantized)
+    rh_stacc, lh_stacc, rh_acc, lh_acc, rh_arp, lh_arp = _extract_expressive_markings(
+        notes, pedals, tracked_beats, beat_sec, t0, rh_raw, lh_raw, beats_per_bar
+    )
+    rh_events = _expand_cross_bar_ties(rh_raw, beats_per_bar, measure_count, pedal_bars=pedal_bars)
+    lh_events = _expand_cross_bar_ties(lh_raw, beats_per_bar, measure_count, pedal_bars=pedal_bars)
     diagnostics.append(
-        f"Hand separation assigned {len(rh_events)} right-hand and {len(lh_events)} left-hand events."
+        f"Hand separation assigned {len(rh_raw)} right-hand and {len(lh_raw)} left-hand events."
     )
 
-    # Device-invariant relative dynamics per measure (flat-velocity safe)
     all_vels = [v for _, _, _, v in quantized]
     vel_lo = min(all_vels) if all_vels else 40.0
     vel_hi = max(all_vels) if all_vels else 100.0
@@ -368,29 +1605,27 @@ def draft_score_from_audio(
         m_idx = int(o_q // beats_per_bar) + 1
         vels_by_bar[m_idx].append(_normalize_velocity(vel, vel_lo, vel_hi))
 
-    # Map detected pedal intervals onto measures only where overlap >= 25% of a bar (avoids barline spill)
-    pedal_bars: set[int] = set()
-    bar_sec = beats_per_bar * beat_sec
-    min_pedal_overlap = max(0.25, bar_sec * 0.25)
-    for ped in pedals:
-        if ped.offset_sec - ped.onset_sec < 0.25:
-            continue
-        for m_num in range(1, measure_count + 1):
-            b_start = t0 + (m_num - 1) * bar_sec
-            b_end = b_start + bar_sec
-            ov = min(ped.offset_sec, b_end) - max(ped.onset_sec, b_start)
-            if ov >= min_pedal_overlap:
-                pedal_bars.add(m_num)
-
     sc = stream.Score()
     sc.metadata = metadata.Metadata()
     sc.metadata.title = title.strip() or f"Audio Draft — {filename.rsplit('.', 1)[0]}"
-    sc.metadata.composer = composer.strip() or "Transcribed by Musix Audio Drafter"
+    sc.metadata.composer = composer.strip() or "Transcribed by Musix"
 
     rh_part = stream.Part(id="RH")
     lh_part = stream.Part(id="LH")
     rh_part.append(clef.TrebleClef())
-    lh_part.append(clef.BassClef())
+
+    # Choose opening LH clef based on the first non-empty LH measures (standard piano engraving:
+    # high-register intros like Sakamoto / Li Jian / Debussy open both staves in Treble Clef!).
+    first_lh_pitches: list[int] = []
+    for m_probe in range(1, min(measure_count, 10) + 1):
+        ps_start = float((m_probe - 1) * beats_per_bar)
+        ps_end = float(m_probe * beats_per_bar)
+        p_in = [ev[2] for ev in lh_events if ps_start <= ev[0] < ps_end]
+        if p_in:
+            first_lh_pitches = p_in
+            break
+    lh_is_treble = bool(first_lh_pitches and min(first_lh_pitches) >= 60 and max(first_lh_pitches) >= 65)
+    lh_part.append(clef.TrebleClef() if lh_is_treble else clef.BassClef())
 
     notes_written = 0
     last_dyn: str | None = None
@@ -406,6 +1641,8 @@ def draft_score_from_audio(
             m_rh.append(meter.TimeSignature(ts_str))
             m_lh.append(meter.TimeSignature(ts_str))
             m_rh.append(tempo.MetronomeMark(number=bpm))
+        elif m_num in tempo_changes_by_bar:
+            m_rh.append(tempo.MetronomeMark(number=tempo_changes_by_bar[m_num]))
 
         if m_num in vels_by_bar:
             bar_dyn = _norm_to_dynamic(statistics.mean(vels_by_bar[m_num]))
@@ -415,24 +1652,67 @@ def draft_score_from_audio(
 
         bar_rh = [ev for ev in rh_events if m_start_q <= ev[0] < m_end_q]
         bar_lh = [ev for ev in lh_events if m_start_q <= ev[0] < m_end_q]
+        is_ped = m_num in pedal_bars
+
+        # Dynamic LH clef switching (with hysteresis so clef never flickers bar-to-bar):
+        # switch Bass -> Treble when all LH notes sit >= D4 (62) with top >= G4 (67) (avoiding 3-6 ledger lines);
+        # switch Treble -> Bass when any LH note drops < A3 (57) or median drops < C4 (60).
+        if m_num > 1 and bar_lh:
+            lh_pitches = [ev[2] for ev in bar_lh]
+            lh_lo = min(lh_pitches)
+            lh_hi = max(lh_pitches)
+            lh_med = statistics.median(lh_pitches)
+            if not lh_is_treble and lh_lo >= 62 and lh_hi >= 67:
+                m_lh.append(clef.TrebleClef())
+                lh_is_treble = True
+            elif lh_is_treble and (lh_lo < 57 or lh_med < 60):
+                m_lh.append(clef.BassClef())
+                lh_is_treble = False
 
         notes_written += _fill_measure_part(
-            bar_rh, m_start_q, beats_per_bar, k_obj, m_rh, is_right_hand=True
+            bar_rh,
+            m_start_q,
+            beats_per_bar,
+            k_obj,
+            m_rh,
+            is_right_hand=True,
+            is_pedaled_bar=is_ped,
+            staccato_onsets=rh_stacc,
+            accent_onsets=rh_acc,
+            arpeggio_onsets=rh_arp,
         )
         notes_written += _fill_measure_part(
-            bar_lh, m_start_q, beats_per_bar, k_obj, m_lh, is_right_hand=False
+            bar_lh,
+            m_start_q,
+            beats_per_bar,
+            k_obj,
+            m_lh,
+            is_right_hand=False,
+            is_pedaled_bar=is_ped,
+            staccato_onsets=lh_stacc,
+            accent_onsets=lh_acc,
+            arpeggio_onsets=lh_arp,
         )
-
-        if m_num in pedal_bars:
-            m_lh.insert(0.0, expressions.TextExpression("Ped."))
-            m_lh.insert(max(0.5, float(beats_per_bar) - 0.5), expressions.TextExpression("*"))
 
         rh_part.append(m_rh)
         lh_part.append(m_lh)
 
     sc.insert(0, rh_part)
     sc.insert(0, lh_part)
+    sc.insert(
+        0,
+        layout.StaffGroup(
+            [rh_part, lh_part],
+            name="Piano",
+            abbreviation="Pno.",
+            symbol="brace",
+            barTogether=True,
+        ),
+    )
     xml_bytes = m21ToXml.GeneralObjectExporter(sc).parse()
+    xml_bytes = _inject_musicxml_pedals(
+        xml_bytes, pedal_spans_q, beats_per_bar, measure_count, tap_pedals_q=tap_pedals_q
+    )
 
     parsed = parse_score_bytes(xml_bytes, f"{sc.metadata.title}.musicxml")
     quality_report = judge_sheet_quality(

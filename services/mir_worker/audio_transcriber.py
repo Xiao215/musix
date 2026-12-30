@@ -73,11 +73,15 @@ def decode_audio_bytes(raw_bytes: bytes, filename: str = "audio.wav") -> tuple[n
         src = Path(tmpdir) / f"in{suffix}"
         dst = Path(tmpdir) / "out.wav"
         src.write_bytes(raw_bytes)
-        proc = subprocess.run(
-            [ffmpeg_bin, "-y", "-i", str(src), "-ac", "1", "-ar", str(TARGET_SR), str(dst)],
-            capture_output=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [ffmpeg_bin, "-y", "-i", str(src), "-ac", "1", "-ar", str(TARGET_SR), str(dst)],
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("Audio decode timed out via ffmpeg.") from exc
         if proc.returncode != 0 or not dst.exists():
             raise ValueError(
                 f"Audio decode failed via ffmpeg: {proc.stderr.decode(errors='ignore')[:200]}"

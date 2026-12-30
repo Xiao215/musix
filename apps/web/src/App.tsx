@@ -1,74 +1,73 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
+  ArrowLeft,
   AudioWaveform,
   BookOpen,
+  Download,
   FileAudio,
+  FileMusic,
   Keyboard,
   Loader2,
   Mic,
   Music,
-  Pause,
-  Play,
   Plus,
+  RefreshCw,
   Settings,
-  ShieldCheck,
   Sparkles,
   Square,
-  Trash2,
-  TrendingUp,
+  X,
 } from "lucide-react";
 import {
   DEFAULT_APP_SETTINGS,
-  GENRE_PROFILES,
   getProviderPreset,
   hashOverlayState,
-  inputSourceLabel,
   requestByokCoachingWithStatus,
-  scoreTierLabel,
-  scoreTone,
   type AppSettings,
   type AssistantAction,
   type EditionSummary,
   type GenreProfile,
   type PracticeSessionSummary,
-  type PreviewHandsMode,
   type PreviewPlan,
   type SettingsTabId,
+  type SheetTag,
   type WorkWithEditions,
 } from "@musix/music-core";
 import {
   analyzeLiveMidi,
   analyzePracticeAudio,
   autoAnnotateSheetEdition,
-  deletePracticeSession,
   deleteWork,
+  fetchAuthMe,
   fetchEditionMusicXml,
   fetchEditionPreviewPlan,
   fetchPracticeSessions,
-  fetchPracticeTrends,
   fetchSettings,
+  fetchTags,
   fetchWorks,
+  getEditionMusicXmlDownloadUrl,
   getEditionReferenceAudioUrl,
-  patchOverlay,
+  importCatalogEntry,
+  patchPracticeSessionCoach,
   runDemoPracticeTake,
   saveSettings,
   uploadSheetFile,
+  type AuthStatus,
   type StorageInfo,
-  type TrendsResponse,
 } from "./api/client";
 import { AiSidePanel } from "./components/AiSidePanel";
 import { AnalysisInspector } from "./components/AnalysisInspector";
-import { ProgressTrendChart } from "./components/ProgressTrendChart";
+import { ScorePlaybackBar } from "./components/ScorePlaybackBar";
 import { ScoreViewer } from "./components/ScoreViewer";
-import { SectionDrillBar } from "./components/SectionDrillBar";
 import { SettingsModal } from "./components/SettingsModal";
 import { SheetStudioView } from "./components/SheetStudioView";
-import { ShortcutsModal } from "./components/ShortcutsModal";
+import { TagPicker } from "./components/TagPicker";
 import { UploadSheetModal } from "./components/UploadSheetModal";
 import { usePracticeCapture } from "./hooks/usePracticeCapture";
+import { ConcertPianoPlayer } from "./utils/concertPianoPlayer";
 import { isEditableTarget } from "./utils/exportReport";
 
-type PrimaryView = "studio" | "library" | "progress";
+type PrimaryView = "library" | "import" | "sheet" | "practice";
 
 function formatClock(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -78,39 +77,42 @@ function formatClock(sec: number): string {
 }
 
 export function App() {
-  const [view, setView] = useState<PrimaryView>("studio");
+  // Sheet-first architecture: users land in My Sheets (Vault / Backblaze B2),
+  // open a piece in full-width Sheet View, and jump into dedicated Practice & Rate when recording.
+  const [view, setView] = useState<PrimaryView>("library");
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [storageInfo, setStorageInfo] = useState<StorageInfo | null>(null);
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>("ai");
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>("general");
   const [uploadOpen, setUploadOpen] = useState(false);
-  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [scoreFullscreen, setScoreFullscreen] = useState(false);
+  const [pendingDeleteWork, setPendingDeleteWork] = useState<{ id: string; title: string } | null>(
+    null
+  );
+  const [deletingWork, setDeletingWork] = useState(false);
   const [aiPanelOpen, setAiPanelOpen] = useState(false);
-  const [aiPromptSeed, setAiPromptSeed] = useState<{
-    nonce: number;
-    measure?: number;
-    prompt?: string;
-  } | null>(null);
   const [sheetTabSeed, setSheetTabSeed] = useState<{
     nonce: number;
-    tab: "library" | "refine" | "draft" | "catalog";
-    editionId?: string;
+    tab: "library" | "import";
+    importTab?: "catalog" | "video_audio" | "upload";
   } | null>(null);
 
   const [works, setWorks] = useState<WorkWithEditions[]>([]);
+  const [allTags, setAllTags] = useState<SheetTag[]>([]);
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [selectedWorkId, setSelectedWorkId] = useState<string>("");
   const [selectedEditionId, setSelectedEditionId] = useState<string>("");
   const [genreOverride, setGenreOverride] = useState<GenreProfile>("classical");
 
-  const [musicXml, setMusicXml] = useState<string | null>(null);
+  const [loadedXml, setLoadedXml] = useState<{ editionId: string; xml: string } | null>(null);
   const [loadingXml, setLoadingXml] = useState(false);
   const [sessions, setSessions] = useState<PracticeSessionSummary[]>([]);
   const [activeSession, setActiveSession] = useState<PracticeSessionSummary | null>(null);
   const [selectedMeasure, setSelectedMeasure] = useState<number | null>(null);
-  const [showHeatmap, setShowHeatmap] = useState(true);
-  const [trends, setTrends] = useState<TrendsResponse | null>(null);
+  const [scoreZoom, setScoreZoom] = useState<number>(DEFAULT_APP_SETTINGS.sheet.defaultZoom);
 
-  // Section Drill Loop state
+  // Section Drill Loop state (controlled by AI agent actions when requested)
   const [loopEnabled, setLoopEnabled] = useState(false);
   const [loopStartMeasure, setLoopStartMeasure] = useState(1);
   const [loopEndMeasure, setLoopEndMeasure] = useState(4);
@@ -119,14 +121,18 @@ export function App() {
   const [coachingLoading, setCoachingLoading] = useState(false);
   const [coachingError, setCoachingError] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
-  const [demoScenario, setDemoScenario] = useState<
-    "expressive" | "flat_dynamics" | "blurred_pedal" | "wrong_notes"
-  >("expressive");
 
-  // Audio playback state (A/B: User Take vs Clean Studio Reference)
+  // Audio playback state:
+  // - Reference / Sheet Preview uses ConcertPianoPlayer (real multi-sampled Concert Grand via smplr)
+  //   with automatic fallback to backend WAV (<audio>) if offline/unsupported.
+  // - Practice "My Take" uses <audio> element streaming the recorded take.
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const [audioSourceMode, setAudioSourceMode] = useState<"take" | "reference">("take");
+  const concertPlayerRef = useRef<ConcertPianoPlayer | null>(null);
+  const [concertSamplerFailed, setConcertSamplerFailed] = useState(false);
+  const [audioSourceMode, setAudioSourceMode] = useState<"take" | "reference">("reference");
   const [isPlaying, setIsPlaying] = useState(false);
+  const [audioLoading, setAudioLoading] = useState(false);
+  const [audioError, setAudioError] = useState<string | null>(null);
   const [playTime, setPlayTime] = useState(0);
   const [audioDuration, setAudioDuration] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1.0);
@@ -134,47 +140,57 @@ export function App() {
   const audioFileInputRef = useRef<HTMLInputElement | null>(null);
   const capture = usePracticeCapture(settings);
 
-  const resetAudioTransport = () => {
+  // Initialize Concert Grand Piano engine once
+  useEffect(() => {
+    const player = new ConcertPianoPlayer();
+    player.setCallbacks({
+      onTimeUpdate: (sec) => setPlayTime(sec),
+      onEnded: () => setIsPlaying(false),
+    });
+    concertPlayerRef.current = player;
+    return () => {
+      player.dispose();
+      concertPlayerRef.current = null;
+    };
+  }, []);
+
+  const resetAudioTransport = useCallback(() => {
+    concertPlayerRef.current?.stop();
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.currentTime = 0;
     }
     setIsPlaying(false);
+    setAudioLoading(false);
+    setAudioError(null);
     setPlayTime(0);
     setAudioDuration(0);
-  };
-
-  const refreshTrends = useCallback(async () => {
-    try {
-      const tr = await fetchPracticeTrends();
-      setTrends(tr);
-    } catch {
-      // ignore non-critical trends error
-    }
   }, []);
 
   const loadInitialData = useCallback(async () => {
     try {
-      const [settingsRes, worksList, allSessions, trendsRes] = await Promise.all([
+      const [settingsRes, worksList, tagsList, allSessions, authRes] = await Promise.all([
         fetchSettings(),
         fetchWorks(),
+        fetchTags().catch(() => []),
         fetchPracticeSessions(),
-        fetchPracticeTrends(),
+        fetchAuthMe().catch(() => null),
       ]);
       setSettings(settingsRes.settings);
       setStorageInfo(settingsRes.storageInfo);
-      setShowHeatmap(settingsRes.settings.sheet.showPracticeHeatmap);
+      if (authRes) setAuthStatus(authRes);
+      setScoreZoom(settingsRes.settings.sheet.defaultZoom);
       setWorks(worksList);
+      setAllTags(tagsList);
       setSessions(allSessions);
-      setTrends(trendsRes);
       if (worksList.length > 0) {
         const firstWork = worksList[0];
-        setSelectedWorkId(firstWork.id);
+        setSelectedWorkId((prev) => prev || firstWork.id);
         setGenreOverride(firstWork.genreProfile);
         if (firstWork.editions[0]) {
-          setSelectedEditionId(firstWork.editions[0].id);
+          setSelectedEditionId((prev) => prev || firstWork.editions[0].id);
           const matching = allSessions.find((s) => s.editionId === firstWork.editions[0].id) ?? null;
-          setActiveSession(matching);
+          setActiveSession((prev) => prev ?? matching);
         }
       }
     } catch (err) {
@@ -204,8 +220,6 @@ export function App() {
     );
   }, [activeWork, selectedEditionId]);
 
-  const [trendsEditionFilter, setTrendsEditionFilter] = useState<string>("");
-
   const activeEditionIdForFetch = activeEdition?.id ?? "";
   const activeOverlayHash = useMemo(
     () => hashOverlayState(activeEdition?.overlays ?? []),
@@ -213,23 +227,39 @@ export function App() {
   );
 
   const [previewPlan, setPreviewPlan] = useState<PreviewPlan | null>(null);
-  const [previewHands, setPreviewHands] = useState<PreviewHandsMode>("both");
-  const [previewApplyOverlays, setPreviewApplyOverlays] = useState(true);
   const [previewRevision, setPreviewRevision] = useState(0);
-  const [autoAnnotating, setAutoAnnotating] = useState(false);
   const [studioNotice, setStudioNotice] = useState<string | null>(null);
+
+  const adjustScoreZoom = useCallback((delta: number) => {
+    setScoreZoom((prev) => Math.max(0.55, Math.min(1.5, Math.round((prev + delta) * 100) / 100)));
+  }, []);
+
+  const musicXml =
+    loadedXml && activeEdition && loadedXml.editionId === activeEdition.id
+      ? loadedXml.xml
+      : null;
 
   useEffect(() => {
     setStudioNotice(null);
-    if (!activeEditionIdForFetch) return;
+    if (!activeEditionIdForFetch) {
+      setLoadedXml(null);
+      return;
+    }
     let cancelled = false;
     setLoadingXml(true);
+    setLoadedXml((prev) => (prev?.editionId === activeEditionIdForFetch ? prev : null));
     fetchEditionMusicXml(activeEditionIdForFetch)
       .then((xml) => {
-        if (!cancelled) setMusicXml(xml);
+        if (!cancelled) {
+          setLoadedXml({ editionId: activeEditionIdForFetch, xml });
+          setBannerError(null);
+        }
       })
       .catch((err) => {
-        if (!cancelled) setBannerError(err instanceof Error ? err.message : "Failed to load score.");
+        if (!cancelled) {
+          setLoadedXml(null);
+          setBannerError(err instanceof Error ? err.message : "Failed to load score.");
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingXml(false);
@@ -237,32 +267,49 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeEditionIdForFetch]);
+  }, [activeEditionIdForFetch, previewRevision]);
 
   useEffect(() => {
     if (!activeEditionIdForFetch) {
       setPreviewPlan(null);
+      concertPlayerRef.current?.loadPlan(null);
       return;
     }
     let cancelled = false;
+    setPreviewPlan((prev) => (prev?.editionId === activeEditionIdForFetch ? prev : null));
     fetchEditionPreviewPlan(activeEditionIdForFetch, {
-      hands: previewHands,
-      applyOverlays: previewApplyOverlays,
+      hands: "both",
+      applyOverlays: true,
     })
       .then((plan) => {
-        if (!cancelled) setPreviewPlan(plan);
+        if (!cancelled) {
+          setPreviewPlan(plan);
+          concertPlayerRef.current?.loadPlan(plan);
+        }
       })
       .catch(() => {
-        if (!cancelled) setPreviewPlan(null);
+        if (!cancelled) {
+          setPreviewPlan(null);
+          concertPlayerRef.current?.loadPlan(null);
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [activeEditionIdForFetch, previewHands, previewApplyOverlays, activeOverlayHash, previewRevision]);
+  }, [activeEditionIdForFetch, activeOverlayHash, previewRevision]);
 
   const pendingSeekRef = useRef<{ timeSec: number; autoPlay: boolean } | null>(null);
 
-  const isTakeAudioActive = audioSourceMode === "take" && Boolean(activeSession?.audioUrl);
+  // In Sheet View we always audition the piece reference (Concert Grand);
+  // in Practice & Rate we support A/B switching between My Take and Concert Grand.
+  const isTakeAudioActive =
+    view === "practice" && audioSourceMode === "take" && Boolean(activeSession?.audioUrl);
+
+  const useGrandSampler =
+    !isTakeAudioActive &&
+    !concertSamplerFailed &&
+    Boolean(previewPlan?.notes && previewPlan.notes.length > 0);
+
   const playingMeasure = useMemo<number | null>(() => {
     if (!isPlaying && playTime <= 0.01) return null;
     if (isTakeAudioActive && activeSession?.report?.measureBreakdown?.length) {
@@ -280,12 +327,7 @@ export function App() {
     return null;
   }, [isPlaying, playTime, isTakeAudioActive, activeSession?.report?.measureBreakdown, previewPlan?.measureTimings]);
 
-  const livePreviewBar = useMemo(() => {
-    if (!previewPlan?.measureTimings?.length || playingMeasure === null) return null;
-    return previewPlan.measureTimings.find((m) => m.measure === playingMeasure) ?? null;
-  }, [previewPlan?.measureTimings, playingMeasure]);
-
-  // Unified bar timings for Section Drill Loop (works in BOTH A · My Take AND B · Preview!)
+  // Unified bar timings for playback/looping
   const drillBarTimings = useMemo(() => {
     if (isTakeAudioActive && activeSession?.report?.measureBreakdown?.length) {
       return activeSession.report.measureBreakdown;
@@ -312,90 +354,238 @@ export function App() {
     return [];
   }, [isTakeAudioActive, activeSession?.report?.measureBreakdown, previewPlan?.measureTimings]);
 
+  // Stop audio when switching primary views
   useEffect(() => {
-    if (view !== "studio") {
-      setIsPlaying(false);
+    concertPlayerRef.current?.stop();
+    if (audioRef.current) {
+      audioRef.current.pause();
+    }
+    setIsPlaying(false);
+    setAudioLoading(false);
+    if (view !== "sheet" && view !== "practice") {
+      setScoreFullscreen(false);
       setPlayTime(0);
     }
   }, [view]);
 
+  // Sync playback rate across both engines
   useEffect(() => {
+    concertPlayerRef.current?.setPlaybackRate(playbackRate);
     if (audioRef.current) {
       audioRef.current.playbackRate = playbackRate;
     }
-  }, [playbackRate, audioSourceMode, activeEditionIdForFetch, activeSession?.audioUrl, previewHands, previewApplyOverlays]);
+  }, [playbackRate, audioSourceMode, activeEditionIdForFetch, activeSession?.audioUrl]);
 
-  // Reset playing state cleanly whenever preview audio URL parameters change mid-playback
+  // Sync loop region to Concert Grand scheduler
+  useEffect(() => {
+    const startBar = drillBarTimings.find((m) => m.measure === loopStartMeasure);
+    const endBar = drillBarTimings.find((m) => m.measure === loopEndMeasure);
+    if (loopEnabled && startBar && endBar && endBar.endSec > startBar.startSec) {
+      concertPlayerRef.current?.setLoop(true, startBar.startSec, endBar.endSec);
+    } else {
+      concertPlayerRef.current?.setLoop(false, 0, 0);
+    }
+  }, [loopEnabled, loopStartMeasure, loopEndMeasure, drillBarTimings]);
+
+  // Reset playing state cleanly whenever preview overlay parameters change mid-playback
   useEffect(() => {
     if (!isTakeAudioActive) {
+      concertPlayerRef.current?.stop();
       setIsPlaying(false);
       setPlayTime(0);
     }
   }, [activeOverlayHash, previewRevision, isTakeAudioActive]);
 
-  const seekAudioSafely = (targetSec: number, autoPlay: boolean) => {
+  const seekHtmlAudioSafely = useCallback(
+    (targetSec: number, autoPlay: boolean) => {
+      const el = audioRef.current;
+      if (!el) return;
+      setAudioError(null);
+      const clamped = Math.max(0, targetSec);
+      if (el.readyState < 1 || el.error) {
+        pendingSeekRef.current = { timeSec: clamped, autoPlay };
+        setAudioLoading(true);
+        el.load();
+        return;
+      }
+      const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : clamped;
+      el.currentTime = Math.min(clamped, maxDur);
+      setPlayTime(el.currentTime);
+      if (autoPlay) {
+        el.playbackRate = playbackRate;
+        setAudioLoading(true);
+        void el
+          .play()
+          .then(() => {
+            setIsPlaying(true);
+            setAudioLoading(false);
+          })
+          .catch((err) => {
+            setIsPlaying(false);
+            setAudioLoading(false);
+            setAudioError(
+              err instanceof Error
+                ? `Playback blocked or failed: ${err.message}`
+                : "Unable to start audio playback."
+            );
+          });
+      }
+    },
+    [playbackRate]
+  );
+
+  const playGrandAt = useCallback(
+    async (targetSec?: number) => {
+      const player = concertPlayerRef.current;
+      if (!player || !previewPlan?.notes?.length) {
+        seekHtmlAudioSafely(targetSec ?? playTime, true);
+        return;
+      }
+      if (audioRef.current && !audioRef.current.paused) {
+        audioRef.current.pause();
+      }
+      setAudioError(null);
+      if (!player.isLoaded()) {
+        setAudioLoading(true);
+      }
+      player.setPlaybackRate(playbackRate);
+      const ok = await player.play(targetSec);
+      setAudioLoading(false);
+      if (ok) {
+        setAudioDuration(player.getDuration());
+        setIsPlaying(true);
+      } else {
+        // Automatic graceful fallback to upgraded backend WAV synth
+        setConcertSamplerFailed(true);
+        seekHtmlAudioSafely(targetSec ?? playTime, true);
+      }
+    },
+    [playTime, playbackRate, previewPlan?.notes?.length, seekHtmlAudioSafely]
+  );
+
+  const handleTogglePlayback = useCallback(() => {
+    setAudioError(null);
+    if (useGrandSampler) {
+      const player = concertPlayerRef.current;
+      if (!player) return;
+      if (isPlaying || player.isPlaying()) {
+        player.pause();
+        setIsPlaying(false);
+        setAudioLoading(false);
+      } else {
+        void playGrandAt(playTime);
+      }
+      return;
+    }
+
     const el = audioRef.current;
     if (!el) return;
-    const clamped = Math.max(0, targetSec);
-    if (el.readyState < 1) {
-      pendingSeekRef.current = { timeSec: clamped, autoPlay };
-      el.load();
-      return;
-    }
-    const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : clamped;
-    el.currentTime = Math.min(clamped, maxDur);
-    setPlayTime(el.currentTime);
-    if (autoPlay) {
+    if (el.paused) {
       el.playbackRate = playbackRate;
-      void el.play().then(() => setIsPlaying(true)).catch(() => {});
+      if (el.error || el.networkState === HTMLMediaElement.NETWORK_NO_SOURCE) {
+        pendingSeekRef.current = { timeSec: playTime, autoPlay: true };
+        setAudioLoading(true);
+        el.load();
+        return;
+      }
+      setAudioLoading(el.readyState < 3);
+      void el
+        .play()
+        .then(() => {
+          setIsPlaying(true);
+          setAudioLoading(false);
+        })
+        .catch((err) => {
+          setIsPlaying(false);
+          setAudioLoading(false);
+          const msg = err instanceof Error ? err.message : String(err);
+          setAudioError(
+            /abort/i.test(msg)
+              ? null
+              : "Could not play audio preview. Verify the Musix backend is running, then click Retry."
+          );
+        });
+    } else {
+      el.pause();
+      setIsPlaying(false);
+      setAudioLoading(false);
     }
-  };
+  }, [isPlaying, playGrandAt, playTime, playbackRate, useGrandSampler]);
 
-  const handleSeekPreviewMeasure = (measure: number, startSec: number) => {
-    setSelectedMeasure(measure);
-    if (!audioRef.current) return;
-    const targetSec = Math.max(0, startSec);
-    if (audioSourceMode === "take" && activeSession?.audioUrl) {
-      pendingSeekRef.current = { timeSec: targetSec, autoPlay: true };
-      setAudioSourceMode("reference");
-      return;
-    }
-    seekAudioSafely(targetSec, true);
-  };
+  const handleScrub = useCallback(
+    (targetSec: number) => {
+      const clamped = Math.max(0, targetSec);
+      setPlayTime(clamped);
+      if (useGrandSampler) {
+        concertPlayerRef.current?.seek(clamped);
+      } else if (audioRef.current) {
+        audioRef.current.currentTime = clamped;
+      }
+    },
+    [useGrandSampler]
+  );
 
-  const handleAcceptAllOverlayItems = async (overlayId: string) => {
-    const targetOv = activeEdition?.overlays.find((o) => o.id === overlayId);
-    if (!targetOv) return;
-    const pending = targetOv.items.filter((it) => (it.status ?? "proposed") === "proposed");
-    if (pending.length === 0) return;
-    try {
-      const latest = await patchOverlay(overlayId, { bulkStatus: "accepted" });
-      updateOverlayInState(latest);
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : "Unable to accept overlay items.");
-    }
-  };
+  const handleSeekPreviewMeasure = useCallback(
+    (measure: number, startSec: number) => {
+      setSelectedMeasure(measure);
+      const targetSec = Math.max(0, startSec);
+      if (view === "practice" && audioSourceMode === "take" && activeSession?.audioUrl) {
+        setAudioSourceMode("reference");
+      }
+      if (!concertSamplerFailed && previewPlan?.notes?.length) {
+        void playGrandAt(targetSec);
+        return;
+      }
+      if (audioSourceMode === "take" && activeSession?.audioUrl) {
+        pendingSeekRef.current = { timeSec: targetSec, autoPlay: true };
+        setAudioSourceMode("reference");
+        return;
+      }
+      seekHtmlAudioSafely(targetSec, true);
+    },
+    [
+      activeSession?.audioUrl,
+      audioSourceMode,
+      concertSamplerFailed,
+      playGrandAt,
+      previewPlan?.notes?.length,
+      seekHtmlAudioSafely,
+      view,
+    ]
+  );
 
-  const handleAutoAnnotateInStudio = async () => {
-    if (!activeEdition) return;
-    setAutoAnnotating(true);
-    setBannerError(null);
-    setStudioNotice(null);
-    try {
-      const res = await autoAnnotateSheetEdition(activeEdition.id, genreOverride);
-      const refreshed = await fetchWorks();
-      setWorks(refreshed);
-      setPreviewApplyOverlays(true);
-      setPreviewRevision((v) => v + 1);
-      setStudioNotice(
-        `${res.pedalingStyle}: proposed ${res.summary.aiPedals} pedal mark(s), ${res.summary.referenceDynamics} dynamic(s), and ${res.summary.referenceTempo} rubato cue(s) (projected sheet quality ${Math.round(res.beforeQuality.overallScore)} → ${Math.round(res.projectedAfterQuality.overallScore)}/100). Toggle "AI Pedal/Dyn ON" vs "Raw Score" in the transport bar below to audition.`
-      );
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : "Auto-annotation failed.");
-    } finally {
-      setAutoAnnotating(false);
-    }
-  };
+  const handleJumpToMeasure = useCallback(
+    (measure: number, startSec?: number) => {
+      setSelectedMeasure((prev) => (prev === measure && startSec === undefined ? null : measure));
+      if (typeof startSec !== "number") return;
+      const targetSec = Math.max(0, startSec);
+      if (view === "practice" && activeSession?.audioUrl) {
+        concertPlayerRef.current?.stop();
+        if (audioSourceMode === "reference") {
+          pendingSeekRef.current = { timeSec: targetSec, autoPlay: true };
+          setAudioSourceMode("take");
+          return;
+        }
+        seekHtmlAudioSafely(targetSec, true);
+        return;
+      }
+      // In Sheet View or without take audio, play Concert Grand from that measure
+      if (!concertSamplerFailed && previewPlan?.notes?.length) {
+        void playGrandAt(targetSec);
+      } else {
+        seekHtmlAudioSafely(targetSec, true);
+      }
+    },
+    [
+      activeSession?.audioUrl,
+      audioSourceMode,
+      concertSamplerFailed,
+      playGrandAt,
+      previewPlan?.notes?.length,
+      seekHtmlAudioSafely,
+      view,
+    ]
+  );
 
   const syncLoopFromSession = (session: PracticeSessionSummary | null) => {
     setLoopEnabled(false);
@@ -418,29 +608,15 @@ export function App() {
     resetAudioTransport();
     const matchingSession = sessions.find((s) => s.editionId === nextEdId) ?? null;
     setActiveSession(matchingSession);
+    setAudioSourceMode(matchingSession?.audioUrl ? "take" : "reference");
     syncLoopFromSession(matchingSession);
-  };
-
-  const handleSelectSession = (session: PracticeSessionSummary, switchToStudio = false) => {
-    const parentWork = works.find((w) => w.editions.some((e) => e.id === session.editionId));
-    if (parentWork) {
-      setSelectedWorkId(parentWork.id);
-      setSelectedEditionId(session.editionId);
-      setGenreOverride(session.genreProfile);
-    }
-    setActiveSession(session);
-    setSelectedMeasure(null);
-    setCoachingError(null);
-    resetAudioTransport();
-    syncLoopFromSession(session);
-    if (switchToStudio) setView("studio");
   };
 
   const handleSaveSettings = async (next: AppSettings) => {
     const res = await saveSettings(next);
     setSettings(res.settings);
     setStorageInfo(res.storageInfo);
-    setShowHeatmap(res.settings.sheet.showPracticeHeatmap);
+    setScoreZoom(res.settings.sheet.defaultZoom);
   };
 
   const handleUploadSheet = async (params: {
@@ -456,20 +632,33 @@ export function App() {
     const uploadedWork = refreshed.find((w) => w.id === res.work.id) ?? res.work;
     const newestEd = uploadedWork.editions[uploadedWork.editions.length - 1];
     handleSelectWork(uploadedWork, newestEd?.id);
-    setView("studio");
+    setView("sheet");
   };
 
-  const handleDeleteWork = async (workId: string, title: string) => {
-    if (!window.confirm(`Remove "${title}" and its practice takes from your library?`)) return;
+  const handleToggleTagFilter = (tagId: string) => {
+    setSelectedTagIds((prev) =>
+      prev.includes(tagId) ? prev.filter((id) => id !== tagId) : [...prev, tagId]
+    );
+  };
+
+  const handleRequestDeleteWork = (workId: string, title: string) => {
+    setPendingDeleteWork({ id: workId, title });
+  };
+
+  const handleConfirmDeleteWork = async () => {
+    if (!pendingDeleteWork) return;
+    const { id: workId } = pendingDeleteWork;
+    setDeletingWork(true);
     try {
       await deleteWork(workId);
-      const [refreshedWorks, refreshedSessions] = await Promise.all([
+      const [refreshedWorks, refreshedTags, refreshedSessions] = await Promise.all([
         fetchWorks(),
+        fetchTags().catch(() => []),
         fetchPracticeSessions(),
       ]);
       setWorks(refreshedWorks);
+      setAllTags(refreshedTags);
       setSessions(refreshedSessions);
-      void refreshTrends();
       if (selectedWorkId === workId) {
         if (refreshedWorks[0]) {
           handleSelectWork(refreshedWorks[0]);
@@ -477,26 +666,14 @@ export function App() {
           setSelectedWorkId("");
           setSelectedEditionId("");
           setActiveSession(null);
-          setMusicXml(null);
+          setLoadedXml(null);
         }
       }
+      setPendingDeleteWork(null);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : "Unable to delete work.");
-    }
-  };
-
-  const handleDeleteSession = async (sessionId: string) => {
-    if (!window.confirm("Delete this practice recording and report?")) return;
-    try {
-      await deletePracticeSession(sessionId);
-      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
-      void refreshTrends();
-      if (activeSession?.id === sessionId) {
-        setActiveSession(null);
-        resetAudioTransport();
-      }
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : "Unable to delete session.");
+    } finally {
+      setDeletingWork(false);
     }
   };
 
@@ -506,38 +683,7 @@ export function App() {
     const createdWork = refreshed.find((w) => w.id === workId);
     if (createdWork) {
       handleSelectWork(createdWork, editionId);
-      setView("studio");
-    }
-  };
-
-  const updateOverlayInState = (updatedOverlay: EditionSummary["overlays"][number]) => {
-    setWorks((prev) =>
-      prev.map((w) => ({
-        ...w,
-        editions: w.editions.map((ed) =>
-          ed.id === updatedOverlay.editionId
-            ? {
-                ...ed,
-                overlays: ed.overlays.map((o) =>
-                  o.id === updatedOverlay.id ? updatedOverlay : o
-                ),
-              }
-            : ed
-        ),
-      }))
-    );
-  };
-
-  const handleOverlayItemStatus = async (
-    overlayId: string,
-    itemId: string,
-    status: "accepted" | "rejected"
-  ) => {
-    try {
-      const updated = await patchOverlay(overlayId, { itemId, status });
-      updateOverlayInState(updated);
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : "Unable to update overlay status.");
+      setView("sheet");
     }
   };
 
@@ -553,7 +699,40 @@ export function App() {
     }
     setLoopEnabled(false);
     resetAudioTransport();
-    void refreshTrends();
+
+    const presetMeta = getProviderPreset(settings.ai.providerPreset);
+    const canAutoCoach = Boolean(
+      settings.ai.autoCoachAfterAnalysis &&
+        settings.ai.baseUrl &&
+        settings.ai.coachModel &&
+        (!presetMeta.needsApiKey || settings.ai.apiKey) &&
+        session.report
+    );
+    if (canAutoCoach && session.report) {
+      const targetSessionId = session.id;
+      const targetReport = session.report;
+      setCoachingLoading(true);
+      void requestByokCoachingWithStatus(targetReport, settings)
+        .then(({ coach }) => {
+          if (coach.source === "byok_llm") {
+            void patchPracticeSessionCoach(targetSessionId, coach).catch(() => {});
+            setActiveSession((prev) =>
+              prev && prev.id === targetSessionId && prev.report
+                ? { ...prev, report: { ...prev.report, coach } }
+                : prev
+            );
+            setSessions((prev) =>
+              prev.map((s) =>
+                s.id === targetSessionId && s.report
+                  ? { ...s, report: { ...s.report, coach } }
+                  : s
+              )
+            );
+          }
+        })
+        .catch(() => {})
+        .finally(() => setCoachingLoading(false));
+    }
   };
 
   const handleMicToggle = async () => {
@@ -639,39 +818,14 @@ export function App() {
     try {
       const session = await runDemoPracticeTake({
         editionId: activeEdition.id,
-        scenario: demoScenario,
+        scenario: "expressive",
         genreProfile: genreOverride,
       });
       recordCompletedSession(session);
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : "Demo take failed.");
+      setBannerError(err instanceof Error ? err.message : "Sample take failed.");
     } finally {
       setAnalyzing(false);
-    }
-  };
-
-  const handleJumpToMeasure = (measure: number, startSec?: number) => {
-    setSelectedMeasure((prev) => (prev === measure && startSec === undefined ? null : measure));
-    if (typeof startSec === "number" && audioRef.current) {
-      const targetSec = Math.max(0, startSec);
-      if (audioSourceMode === "reference" && activeSession?.audioUrl) {
-        pendingSeekRef.current = { timeSec: targetSec, autoPlay: true };
-        setAudioSourceMode("take");
-        return;
-      }
-      seekAudioSafely(targetSec, true);
-    }
-  };
-
-  const handleTogglePlayback = () => {
-    const el = audioRef.current;
-    if (!el) return;
-    if (el.paused) {
-      el.playbackRate = playbackRate;
-      void el.play().then(() => setIsPlaying(true)).catch(() => {});
-    } else {
-      el.pause();
-      setIsPlaying(false);
     }
   };
 
@@ -687,53 +841,47 @@ export function App() {
       if (error) {
         setCoachingError(error);
       }
+      if (coach.source === "byok_llm") {
+        void patchPracticeSessionCoach(activeSession.id, coach).catch(() => {});
+      }
       setActiveSession((prev) =>
         prev && prev.report ? { ...prev, report: { ...prev.report, coach } } : prev
+      );
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === activeSession.id && s.report
+            ? { ...s, report: { ...s.report, coach } }
+            : s
+        )
       );
     } finally {
       setCoachingLoading(false);
     }
   };
 
-  const handleToggleOverlay = async (overlayId: string, visible: boolean) => {
-    try {
-      const updated = await patchOverlay(overlayId, { visible });
-      updateOverlayInState(updated);
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : "Unable to toggle overlay.");
-    }
-  };
-
   const handleJumpAiMeasure = (measure: number, editionId?: string) => {
-    if (editionId && editionId !== activeEdition?.id) {
+    const switching = Boolean(editionId && editionId !== activeEdition?.id);
+    if (switching && editionId) {
       const targetWork = works.find((w) => w.editions.some((e) => e.id === editionId));
       if (targetWork) {
         handleSelectWork(targetWork, editionId);
       }
     }
-    setView("studio");
-    const takeBar = activeSession?.report?.measureBreakdown?.find((m) => m.measure === measure);
-    if (takeBar && isTakeAudioActive && activeSession?.audioUrl && (!editionId || editionId === activeEdition?.id)) {
-      if (!audioRef.current) {
-        pendingSeekRef.current = { timeSec: Math.max(0, takeBar.startSec), autoPlay: true };
-        setSelectedMeasure(measure);
-      } else {
+    const targetView = view === "practice" ? "practice" : "sheet";
+    setView(targetView);
+
+    if (targetView === "practice" && isTakeAudioActive && activeSession?.audioUrl && !switching) {
+      const takeBar = activeSession?.report?.measureBreakdown?.find((m) => m.measure === measure);
+      if (takeBar) {
         handleJumpToMeasure(measure, takeBar.startSec);
+        return;
       }
-      return;
     }
-    const prevBar =
-      !editionId || editionId === activeEdition?.id
-        ? previewPlan?.measureTimings?.find((m) => m.measure === measure)
-        : undefined;
+    const prevBar = !switching
+      ? previewPlan?.measureTimings?.find((m) => m.measure === measure)
+      : undefined;
     if (prevBar) {
-      if (!audioRef.current) {
-        pendingSeekRef.current = { timeSec: Math.max(0, prevBar.startSec), autoPlay: true };
-        setAudioSourceMode("reference");
-        setSelectedMeasure(measure);
-      } else {
-        handleSeekPreviewMeasure(measure, prevBar.startSec);
-      }
+      handleSeekPreviewMeasure(measure, prevBar.startSec);
     } else {
       setSelectedMeasure(measure);
     }
@@ -744,10 +892,10 @@ export function App() {
     if (action.kind === "open_refine") {
       setSheetTabSeed({
         nonce: Date.now(),
-        tab: "refine",
-        editionId: targetEdId,
+        tab: "import",
+        importTab: "catalog",
       });
-      setView("library");
+      setView("import");
       return;
     }
     if (action.kind === "auto_annotate") {
@@ -757,37 +905,51 @@ export function App() {
           handleSelectWork(targetWork, targetEdId);
         }
       }
-      setView("studio");
+      setView("sheet");
       if (targetEdId) {
         void (async () => {
-          setAutoAnnotating(true);
           setBannerError(null);
           try {
             const targetWork = works.find((w) => w.editions.some((e) => e.id === targetEdId));
-            const res = await autoAnnotateSheetEdition(
+            await autoAnnotateSheetEdition(
               targetEdId,
               targetWork?.genreProfile ?? genreOverride
             );
             const refreshed = await fetchWorks();
             setWorks(refreshed);
             setAudioSourceMode("reference");
-            setPreviewApplyOverlays(true);
             setPreviewRevision((v) => v + 1);
-            setStudioNotice(
-              `${res.pedalingStyle} — proposed ${res.summary.aiPedals} pedal mark(s), ` +
-                `${res.summary.referenceDynamics} dynamic(s), and ${res.summary.referenceTempo} rubato cue(s) ` +
-                `(Sheet Quality ${Math.round(res.beforeQuality.overallScore)} -> ${Math.round(res.projectedAfterQuality.overallScore)}/100).`
-            );
           } catch (err) {
             setBannerError(err instanceof Error ? err.message : "Auto-annotation failed.");
-          } finally {
-            setAutoAnnotating(false);
           }
         })();
       }
       return;
     }
+    if (action.kind === "import_catalog" && action.catalogId) {
+      const catId = action.catalogId;
+      void (async () => {
+        setBannerError(null);
+        try {
+          const res = await importCatalogEntry(catId);
+          const refreshed = await fetchWorks();
+          setWorks(refreshed);
+          const importedWork = refreshed.find((w) => w.id === res.work.id) ?? res.work;
+          handleSelectWork(importedWork, res.edition.id);
+          setView("sheet");
+          setStudioNotice(
+            res.alreadyImported
+              ? `"${importedWork.title}" is already in your vault — opened in Sheet View.`
+              : `Imported "${importedWork.title}" into your Sheet Vault.`
+          );
+        } catch (err) {
+          setBannerError(err instanceof Error ? err.message : "Failed to import catalog piece.");
+        }
+      })();
+      return;
+    }
     if (action.kind === "preview_measure" && action.measure !== undefined) {
+      setAudioSourceMode("reference");
       handleJumpAiMeasure(action.measure, action.editionId);
       return;
     }
@@ -796,25 +958,30 @@ export function App() {
       return;
     }
     if (action.kind === "set_loop" && action.measure !== undefined) {
-      if (targetEdId && targetEdId !== activeEdition?.id) {
+      const switchedEdition = Boolean(targetEdId && targetEdId !== activeEdition?.id);
+      if (switchedEdition && targetEdId) {
         const targetWork = works.find((w) => w.editions.some((e) => e.id === targetEdId));
         if (targetWork) {
           handleSelectWork(targetWork, targetEdId);
         }
       }
-      setView("studio");
+      if (view !== "sheet" && view !== "practice") {
+        setView("sheet");
+      }
       const startM = action.measure;
       const endM = Math.max(startM, action.endMeasure ?? startM);
       setLoopEnabled(true);
       setLoopStartMeasure(startM);
       setLoopEndMeasure(endM);
       setSelectedMeasure(startM);
-      const bar = drillBarTimings.find((m) => m.measure === startM);
-      if (bar) {
-        if (!audioRef.current) {
-          pendingSeekRef.current = { timeSec: Math.max(0, bar.startSec), autoPlay: true };
-        } else {
-          seekAudioSafely(bar.startSec, true);
+      if (!switchedEdition) {
+        const bar = drillBarTimings.find((m) => m.measure === startM);
+        if (bar) {
+          if (useGrandSampler) {
+            void playGrandAt(bar.startSec);
+          } else {
+            seekHtmlAudioSafely(bar.startSec, true);
+          }
         }
       }
     }
@@ -822,19 +989,19 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // Guard modal dialogs first so Ctrl+I and Escape never leak behind Settings/Upload modals
       if (settingsOpen || uploadOpen) return;
 
       if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && (e.key === "i" || e.key === "I")) {
-        if (shortcutsOpen) return;
         e.preventDefault();
         setAiPanelOpen((v) => !v);
         return;
       }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "Escape") {
-        if (shortcutsOpen) {
-          setShortcutsOpen(false);
+        if (pendingDeleteWork) {
+          setPendingDeleteWork(null);
+        } else if (scoreFullscreen) {
+          setScoreFullscreen(false);
         } else if (aiPanelOpen) {
           setAiPanelOpen(false);
         }
@@ -845,52 +1012,57 @@ export function App() {
       if (e.key === "?") {
         if (e.repeat) return;
         e.preventDefault();
-        setShortcutsOpen((v) => !v);
+        setSettingsInitialTab("shortcuts");
+        setSettingsOpen(true);
         return;
       }
-      if (shortcutsOpen) return;
 
       if (e.key === "1") {
-        setView("studio");
-        return;
-      }
-      if (e.key === "2") {
         setView("library");
         return;
       }
-      if (e.key === "3") {
-        setView("progress");
+      if (e.key === "2") {
+        setView("import");
         return;
       }
 
-      if (view !== "studio") return;
-      if (e.key === " " && audioRef.current) {
+      if (view !== "sheet" && view !== "practice") return;
+
+      if (e.key === "p" || e.key === "P") {
         if (e.repeat) return;
         e.preventDefault();
-        const el = audioRef.current;
-        if (el.paused) {
-          el.playbackRate = playbackRate;
-          void el.play().then(() => setIsPlaying(true)).catch(() => {});
-        } else {
-          el.pause();
-          setIsPlaying(false);
-        }
-      } else if ((e.key === "j" || e.key === "J") && audioRef.current) {
+        setView(view === "sheet" ? "practice" : "sheet");
+        return;
+      }
+
+      if (e.key === "f" || e.key === "F") {
+        if (e.repeat) return;
         e.preventDefault();
-        const next = Math.max(0, audioRef.current.currentTime - 2);
-        audioRef.current.currentTime = next;
-        setPlayTime(next);
-      } else if ((e.key === "l" || e.key === "L") && audioRef.current) {
+        setScoreFullscreen((v) => !v);
+        return;
+      }
+      if (e.key === " ") {
+        if (e.repeat) return;
         e.preventDefault();
-        const dur = audioRef.current.duration || audioDuration || 9999;
-        const next = Math.min(dur, audioRef.current.currentTime + 2);
-        audioRef.current.currentTime = next;
-        setPlayTime(next);
-      } else if ((e.key === "a" || e.key === "A") && activeSession?.audioUrl) {
+        handleTogglePlayback();
+      } else if (e.key === "j" || e.key === "J") {
+        e.preventDefault();
+        handleScrub(Math.max(0, playTime - 2));
+      } else if (e.key === "l" || e.key === "L") {
+        e.preventDefault();
+        const dur =
+          (useGrandSampler
+            ? previewPlan?.durationSec
+            : audioDuration ||
+              (isTakeAudioActive && activeSession
+                ? activeSession.durationSec
+                : previewPlan?.durationSec)) || 9999;
+        handleScrub(Math.min(dur, playTime + 2));
+      } else if (view === "practice" && (e.key === "a" || e.key === "A") && activeSession?.audioUrl) {
         if (e.repeat) return;
         setAudioSourceMode("take");
         resetAudioTransport();
-      } else if (e.key === "b" || e.key === "B") {
+      } else if (view === "practice" && (e.key === "b" || e.key === "B")) {
         if (e.repeat) return;
         setAudioSourceMode("reference");
         resetAudioTransport();
@@ -900,13 +1072,20 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     view,
-    shortcutsOpen,
+    pendingDeleteWork,
+    scoreFullscreen,
     aiPanelOpen,
     settingsOpen,
     uploadOpen,
-    playbackRate,
+    playTime,
     audioDuration,
-    activeSession?.audioUrl,
+    activeSession,
+    isTakeAudioActive,
+    previewPlan?.durationSec,
+    useGrandSampler,
+    handleTogglePlayback,
+    handleScrub,
+    resetAudioTransport,
   ]);
 
   const activePreset = getProviderPreset(settings.ai.providerPreset);
@@ -917,32 +1096,169 @@ export function App() {
   );
   const currentReport = activeSession?.report ?? null;
 
+  const totalDurationSec = useGrandSampler
+    ? previewPlan?.durationSec || audioDuration || 0
+    : audioDuration ||
+      (isTakeAudioActive && activeSession
+        ? activeSession.durationSec
+        : previewPlan?.durationSec || 0);
+
+  const renderTopPlaybackBar = (showTakeToggle: boolean) => (
+    <ScorePlaybackBar
+      isPlaying={isPlaying}
+      audioLoading={audioLoading}
+      playTime={playTime}
+      totalDurationSec={totalDurationSec}
+      playingMeasure={playingMeasure}
+      playbackRate={playbackRate}
+      onTogglePlay={handleTogglePlayback}
+      onCommitSeek={handleScrub}
+      onChangeRate={setPlaybackRate}
+      showTakeToggle={showTakeToggle && Boolean(activeSession?.audioUrl)}
+      isTakeAudioActive={isTakeAudioActive}
+      onSwitchAudioSource={(mode) => {
+        setAudioSourceMode(mode);
+        resetAudioTransport();
+      }}
+      zoom={scoreZoom}
+      onAdjustZoom={adjustScoreZoom}
+      fullscreen={scoreFullscreen}
+      onToggleFullscreen={() => setScoreFullscreen((v) => !v)}
+    />
+  );
+
   return (
     <div className="app-shell">
+      {/* Persistent HTMLAudioElement for Practice Take playback and offline backend WAV fallback */}
+      {activeEdition && (view === "sheet" || view === "practice") && (
+        <audio
+          ref={audioRef}
+          preload="none"
+          style={{ display: "none" }}
+          src={
+            isTakeAudioActive && activeSession?.audioUrl
+              ? activeSession.audioUrl
+              : getEditionReferenceAudioUrl(activeEdition.id, {
+                  hands: "both",
+                  applyOverlays: true,
+                  revision: `${previewRevision}-${activeOverlayHash}`,
+                })
+          }
+          onPlay={() => {
+            if (!useGrandSampler) {
+              setIsPlaying(true);
+              setAudioLoading(false);
+              setAudioError(null);
+            }
+          }}
+          onPause={() => {
+            if (!useGrandSampler) {
+              setIsPlaying(false);
+              setAudioLoading(false);
+            }
+          }}
+          onWaiting={() => {
+            if (!useGrandSampler) setAudioLoading(true);
+          }}
+          onCanPlay={() => {
+            if (!useGrandSampler) {
+              setAudioLoading(false);
+              setAudioError(null);
+            }
+          }}
+          onError={() => {
+            if (!useGrandSampler) {
+              setIsPlaying(false);
+              setAudioLoading(false);
+              if (pendingSeekRef.current || isPlaying) {
+                setAudioError(
+                  "Audio stream failed to load from the Musix server. Click Retry Audio."
+                );
+              }
+            }
+          }}
+          onTimeUpdate={(e) => {
+            if (useGrandSampler) return;
+            const cur = e.currentTarget.currentTime;
+            setPlayTime(cur);
+            if (loopEnabled && drillBarTimings.length > 0) {
+              const startBar = drillBarTimings.find((m) => m.measure === loopStartMeasure);
+              const endBar = drillBarTimings.find((m) => m.measure === loopEndMeasure);
+              if (startBar && endBar && cur >= endBar.endSec) {
+                e.currentTarget.currentTime = startBar.startSec;
+                setPlayTime(startBar.startSec);
+              }
+            }
+          }}
+          onLoadedMetadata={(e) => {
+            if (useGrandSampler) return;
+            const el = e.currentTarget;
+            el.playbackRate = playbackRate;
+            setAudioDuration(el.duration || 0);
+            if (pendingSeekRef.current) {
+              const { timeSec, autoPlay } = pendingSeekRef.current;
+              pendingSeekRef.current = null;
+              el.currentTime = Math.min(Math.max(0, timeSec), el.duration || timeSec);
+              setPlayTime(el.currentTime);
+              if (autoPlay) {
+                void el
+                  .play()
+                  .then(() => {
+                    setIsPlaying(true);
+                    setAudioLoading(false);
+                  })
+                  .catch((err) => {
+                    setIsPlaying(false);
+                    setAudioLoading(false);
+                    const msg = err instanceof Error ? err.message : String(err);
+                    if (!/abort/i.test(msg)) {
+                      setAudioError("Could not start audio playback. Click Retry Audio.");
+                    }
+                  });
+              } else {
+                setAudioLoading(false);
+              }
+            }
+          }}
+          onEnded={(e) => {
+            if (useGrandSampler) return;
+            if (loopEnabled && drillBarTimings.length > 0) {
+              const startBar = drillBarTimings.find((m) => m.measure === loopStartMeasure);
+              if (startBar) {
+                e.currentTarget.currentTime = startBar.startSec;
+                setPlayTime(startBar.startSec);
+                void e.currentTarget
+                  .play()
+                  .then(() => setIsPlaying(true))
+                  .catch(() => setIsPlaying(false));
+                return;
+              }
+            }
+            setIsPlaying(false);
+          }}
+        />
+      )}
+
       {/* Studio Top Bar */}
       <header className="topbar">
         <div className="topbar-left">
-          <div className="brand">
+          <button
+            type="button"
+            className="brand brand-btn"
+            onClick={() => setView("library")}
+            title="Return to My Sheets Vault"
+          >
             <span className="brand-mark" aria-hidden="true">
               <Music size={15} strokeWidth={2.1} />
             </span>
             <h1 className="brand-title">Musix</h1>
-          </div>
+          </button>
 
           <nav className="nav-segmented" aria-label="Primary views">
             <button
               type="button"
-              className={`nav-seg-btn ${view === "studio" ? "active" : ""}`}
-              aria-current={view === "studio" ? "page" : undefined}
-              onClick={() => setView("studio")}
-            >
-              <AudioWaveform size={14} />
-              Practice
-            </button>
-            <button
-              type="button"
-              className={`nav-seg-btn ${view === "library" ? "active" : ""}`}
-              aria-current={view === "library" ? "page" : undefined}
+              className={`nav-seg-btn ${view !== "import" ? "active" : ""}`}
+              aria-current={view !== "import" ? "page" : undefined}
               onClick={() => setView("library")}
             >
               <BookOpen size={14} />
@@ -950,12 +1266,12 @@ export function App() {
             </button>
             <button
               type="button"
-              className={`nav-seg-btn ${view === "progress" ? "active" : ""}`}
-              aria-current={view === "progress" ? "page" : undefined}
-              onClick={() => setView("progress")}
+              className={`nav-seg-btn ${view === "import" ? "active" : ""}`}
+              aria-current={view === "import" ? "page" : undefined}
+              onClick={() => setView("import")}
             >
-              <TrendingUp size={14} />
-              Progress
+              <Plus size={14} />
+              Import
             </button>
           </nav>
         </div>
@@ -963,50 +1279,24 @@ export function App() {
         <div className="topbar-right">
           <button
             type="button"
-            className={`ai-topbar-btn ${aiPanelOpen ? "active" : ""}`}
+            className={`btn btn-icon ai-star-btn ${aiPanelOpen ? "active" : ""}`}
+            aria-label="Ask AI Assistant"
             aria-pressed={aiPanelOpen}
             onClick={() => setAiPanelOpen((v) => !v)}
-            title="Toggle AI Sheet Assistant Side Panel (Ctrl+I / Cmd+I)"
+            title="Ask AI (Cmd+I / Ctrl+I)"
           >
-            <Sparkles size={14} />
-            Ask AI
-          </button>
-
-          <button
-            type="button"
-            className="model-pill"
-            onClick={() => {
-              setSettingsInitialTab("ai");
-              setSettingsOpen(true);
-            }}
-            title="Configure BYOK AI model (Gemini, Claude, OpenAI, Ollama, CLI Bridge)"
-          >
-            <span className={`status-dot ${byokConfigured ? "connected" : ""}`} />
-            <span className="model-pill-text">
-              {byokConfigured
-                ? `${activePreset.shortLabel} · ${settings.ai.coachModel}`
-                : "Connect AI Model"}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-icon"
-            onClick={() => setShortcutsOpen(true)}
-            aria-label="Keyboard Shortcuts"
-            title="Keyboard Shortcuts (?)"
-          >
-            <Keyboard size={16} />
+            <Sparkles size={16} />
           </button>
 
           <button
             type="button"
             className="btn btn-icon"
             onClick={() => {
-              setSettingsInitialTab("ai");
+              setSettingsInitialTab("general");
               setSettingsOpen(true);
             }}
             aria-label="Open Studio Settings"
+            title="Settings & Shortcuts"
           >
             <Settings size={16} />
           </button>
@@ -1014,782 +1304,458 @@ export function App() {
       </header>
 
       {(bannerError || capture.error) && (
-        <div style={{ padding: "10px 20px 0" }}>
-          <div className="alert-banner error">
-            <span>{bannerError || capture.error}</span>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => {
-                setBannerError(null);
-                capture.clearError();
-              }}
-            >
-              Dismiss
-            </button>
+        <div className="global-banner-slot">
+          <div className="alert-banner error" role="alert">
+            <span className="alert-banner-msg">
+              <AlertCircle size={15} style={{ flexShrink: 0 }} />
+              <span>{bannerError || capture.error}</span>
+            </span>
+            <div className="alert-banner-actions">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setBannerError(null);
+                  capture.clearError();
+                  void loadInitialData();
+                  setPreviewRevision((v) => v + 1);
+                }}
+              >
+                <RefreshCw size={12.5} />
+                Retry
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon"
+                aria-label="Dismiss error"
+                onClick={() => {
+                  setBannerError(null);
+                  capture.clearError();
+                }}
+              >
+                <X size={14} />
+              </button>
+            </div>
           </div>
         </div>
       )}
 
       <div className="workspace-with-ai">
         <div className="workspace-main-slot">
-      {/* VIEW 1: PRACTICE STUDIO */}
-      {view === "studio" && (
-        <main className="studio-layout">
-          {/* Left Repertoire Rail */}
-          <aside className="rail-left" aria-label="Repertoire and Editions">
-            <div className="rail-header">
-              <p className="section-label">Repertoire ({works.length})</p>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => setUploadOpen(true)}
-              >
-                <Plus size={13} />
-                Import
-              </button>
-            </div>
-
-            <div className="work-list">
-              {works.map((w) => {
-                const isWorkSelected = activeWork?.id === w.id;
-                return (
-                  <div key={w.id} className={`work-card ${isWorkSelected ? "active" : ""}`}>
-                    <button
-                      type="button"
-                      className="work-card-trigger"
-                      onClick={() => handleSelectWork(w)}
-                    >
-                      <span className="work-item-title">{w.title}</span>
-                      <span className="work-item-meta">
-                        <span>{w.composer}</span>
-                        <span className="mono">{w.editions[0]?.measureCount ?? 0}m</span>
-                      </span>
-                    </button>
-                    {w.editions.length > 0 && (
-                      <div className="edition-chip-row">
-                        {w.editions.map((ed) => (
-                          <button
-                            key={ed.id}
-                            type="button"
-                            className={`edition-chip ${
-                              activeEdition?.id === ed.id ? "active" : ""
-                            }`}
-                            onClick={() => handleSelectWork(w, ed.id)}
-                          >
-                            {ed.label}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-
-            {sessions.length > 0 && (
-              <div
-                style={{
-                  marginTop: "auto",
-                  paddingTop: 12,
-                  borderTop: "1px solid var(--border-hairline)",
-                }}
-              >
-                <p className="section-label" style={{ marginBottom: 8 }}>
-                  Recent Takes
-                </p>
-                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  {sessions.slice(0, 5).map((s) => (
-                    <button
-                      key={s.id}
-                      type="button"
-                      className={`work-item ${activeSession?.id === s.id ? "active" : ""}`}
-                      style={{ padding: "7px 9px" }}
-                      onClick={() => handleSelectSession(s)}
-                    >
-                      <div
-                        style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          gap: 8,
-                          fontSize: 12.5,
-                        }}
-                      >
-                        <span
-                          style={{
-                            fontWeight: 500,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {s.workTitle}
-                        </span>
-                        <span className={`badge badge-${scoreTone(s.overallScore)} mono`}>
-                          {Math.round(s.overallScore)}
-                        </span>
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </aside>
-
-          {/* Center Score & Capture Stage */}
-          <section className="stage-center">
-            {activeWork && activeEdition ? (
-              <>
-                <div className="piece-header">
-                  <div style={{ flex: "1 1 280px", minWidth: 0 }}>
-                    <h2 className="piece-title">{activeWork.title}</h2>
-                    <div className="piece-subtitle">
-                      <span>{activeWork.composer}</span>
-                      <span>·</span>
-                      <span className="mono">{activeEdition.keySignature}</span>
-                      <span>·</span>
-                      <span className="mono">{activeEdition.timeSignature}</span>
-                      <span>·</span>
-                      <span className="mono">{Math.round(activeEdition.tempoBpm)} BPM</span>
-                    </div>
-                  </div>
-
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                    <select
-                      aria-label="Genre evaluation profile"
-                      className="select"
-                      style={{ width: "auto", padding: "6px 10px", fontSize: 12.5 }}
-                      value={genreOverride}
-                      onChange={(e) => setGenreOverride(e.target.value as GenreProfile)}
-                    >
-                      {GENRE_PROFILES.map((g) => (
-                        <option key={g.id} value={g.id}>
-                          {g.label} Profile
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                {/* Capture Action Bar */}
-                <div className="capture-toolbar">
-                  <div className="capture-actions">
-                    <button
-                      type="button"
-                      className={`btn ${capture.isRecordingMic ? "btn-record" : "btn-primary"}`}
-                      onClick={handleMicToggle}
-                      disabled={analyzing || capture.isRecordingMidi}
-                    >
-                      {capture.isRecordingMic ? <Square size={14} /> : <Mic size={14} />}
-                      {capture.isRecordingMic
-                        ? `Stop Mic (${formatClock(capture.elapsedSec)})`
-                        : "Record Mic"}
-                    </button>
-
-                    <button
-                      type="button"
-                      className={`btn ${capture.isRecordingMidi ? "btn-record" : ""}`}
-                      onClick={handleMidiToggle}
-                      disabled={analyzing || capture.isRecordingMic}
-                      title={
-                        capture.midiInputs.length > 0
-                          ? `Connected MIDI: ${capture.midiInputs.join(", ")}`
-                          : "Connect USB or Bluetooth MIDI piano"
-                      }
-                    >
-                      {capture.isRecordingMidi ? <Square size={14} /> : <Keyboard size={14} />}
-                      {capture.isRecordingMidi
-                        ? `Stop MIDI (${capture.midiEventCount} ev)`
-                        : capture.midiInputs.length > 0
-                        ? "Record MIDI"
-                        : "MIDI"}
-                    </button>
-
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => audioFileInputRef.current?.click()}
-                      disabled={analyzing || capture.isRecordingMic}
-                    >
-                      <FileAudio size={14} />
-                      Upload Audio / MIDI
-                    </button>
-                    <input
-                      ref={audioFileInputRef}
-                      type="file"
-                      accept=".wav,.webm,.mp3,.m4a,.ogg,.mid,.midi"
-                      style={{ display: "none" }}
-                      onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        if (f) void handleAudioFileUpload(f);
-                        e.target.value = "";
-                      }}
-                    />
-
-                    <div
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        flexWrap: "wrap",
-                        gap: 4,
-                        maxWidth: "100%",
-                      }}
-                    >
-                      <select
-                        aria-label="Demo take scenario"
-                        className="select"
-                        style={{ width: "auto", maxWidth: "100%", padding: "6px 9px", fontSize: 12.5 }}
-                        value={demoScenario}
-                        onChange={(e) =>
-                          setDemoScenario(
-                            e.target.value as
-                              | "expressive"
-                              | "flat_dynamics"
-                              | "blurred_pedal"
-                              | "wrong_notes"
-                          )
-                        }
-                      >
-                        <option value="expressive">Demo: Expressive Take</option>
-                        <option value="flat_dynamics">Demo: Flat Dynamics</option>
-                        <option value="blurred_pedal">Demo: Blurred Pedal</option>
-                        <option value="wrong_notes">Demo: Wrong Notes</option>
-                      </select>
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={handleDemoTake}
-                        disabled={analyzing}
-                      >
-                        {analyzing ? (
-                          <Loader2 size={14} className="spin" />
-                        ) : (
-                          <Sparkles size={14} />
-                        )}
-                        {analyzing ? "Analyzing..." : "Run Demo"}
-                      </button>
-                    </div>
-                  </div>
-
-                  <span className="capture-note">
-                    <ShieldCheck size={14} color="var(--tone-good)" />
-                    Mic quality ignored · Relative dynamics active
-                  </span>
-                </div>
-
-                {studioNotice && (
-                  <div className="alert-banner info">
-                    <span>{studioNotice}</span>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => setStudioNotice(null)}
-                    >
-                      Dismiss
-                    </button>
-                  </div>
-                )}
-
-                {/* Engraved Vector Sheet Music + Overlays + Live Playhead + Measure Heatmap */}
-                <ScoreViewer
-                  edition={activeEdition}
-                  musicXml={musicXml}
-                  loadingXml={loadingXml}
-                  defaultZoom={settings.sheet.defaultZoom}
-                  measureBreakdown={currentReport?.measureBreakdown ?? []}
-                  previewTimings={previewPlan?.measureTimings ?? []}
-                  playingMeasure={playingMeasure}
-                  selectedMeasure={selectedMeasure}
-                  onSelectMeasure={handleJumpToMeasure}
-                  onSeekPreviewMeasure={handleSeekPreviewMeasure}
-                  showHeatmap={showHeatmap}
-                  onToggleHeatmap={() => setShowHeatmap((v) => !v)}
-                  onToggleOverlay={handleToggleOverlay}
-                  onOverlayItemStatus={handleOverlayItemStatus}
-                  onAcceptAllOverlayItems={(ovId) => void handleAcceptAllOverlayItems(ovId)}
-                  onAutoAnnotate={() => void handleAutoAnnotateInStudio()}
-                  autoAnnotating={autoAnnotating}
-                  onAskAiMeasure={(m) => {
-                    setAiPanelOpen(true);
-                    setAiPromptSeed({
-                      nonce: Date.now(),
-                      measure: m,
-                      prompt: `Explain m.${m} — harmony, pedaling, and phrasing tips.`,
-                    });
-                  }}
-                />
-
-                {/* Section Drill Loop + WebAudio Metronome (works for BOTH Take & Sheet Preview!) */}
-                <SectionDrillBar
-                  measureBreakdown={drillBarTimings}
-                  weakestSection={currentReport?.weakestSection ?? null}
-                  defaultBpm={activeEdition.tempoBpm}
-                  timeSignature={activeEdition.timeSignature}
-                  metronomeVolume={settings.audio.metronomeVolume}
-                  loopEnabled={loopEnabled}
-                  loopStartMeasure={loopStartMeasure}
-                  loopEndMeasure={loopEndMeasure}
-                  onChangeLoop={(enabled, startM, endM, autoPlay) => {
-                    setLoopEnabled(enabled);
-                    setLoopStartMeasure(startM);
-                    setLoopEndMeasure(endM);
-                    if (enabled && drillBarTimings.length > 0 && audioRef.current) {
-                      const startBar = drillBarTimings.find((m) => m.measure === startM);
-                      if (startBar) {
-                        seekAudioSafely(startBar.startSec, Boolean(autoPlay));
-                      }
-                    }
-                  }}
-                />
-
-                {/* Audio Playback Transport (A/B: User Take vs Expressive Sheet Preview) */}
-                {(activeSession?.audioUrl || activeEdition) && (
-                  <div className="transport-bar">
-                    <audio
-                      ref={audioRef}
-                      src={
-                        isTakeAudioActive && activeSession?.audioUrl
-                          ? activeSession.audioUrl
-                          : getEditionReferenceAudioUrl(activeEdition.id, {
-                              hands: previewHands,
-                              applyOverlays: previewApplyOverlays,
-                              revision: `${previewRevision}-${activeOverlayHash}`,
-                            })
-                      }
-                      onPlay={() => setIsPlaying(true)}
-                      onPause={() => setIsPlaying(false)}
-                      onError={() => setIsPlaying(false)}
-                      onTimeUpdate={(e) => {
-                        const cur = e.currentTarget.currentTime;
-                        setPlayTime(cur);
-                        if (loopEnabled && drillBarTimings.length > 0) {
-                          const startBar = drillBarTimings.find(
-                            (m) => m.measure === loopStartMeasure
-                          );
-                          const endBar = drillBarTimings.find(
-                            (m) => m.measure === loopEndMeasure
-                          );
-                          if (startBar && endBar && cur >= endBar.endSec) {
-                            e.currentTarget.currentTime = startBar.startSec;
-                            setPlayTime(startBar.startSec);
-                          }
-                        }
-                      }}
-                      onLoadedMetadata={(e) => {
-                        const el = e.currentTarget;
-                        el.playbackRate = playbackRate;
-                        setAudioDuration(el.duration || 0);
-                        if (pendingSeekRef.current) {
-                          const { timeSec, autoPlay } = pendingSeekRef.current;
-                          pendingSeekRef.current = null;
-                          el.currentTime = Math.min(Math.max(0, timeSec), el.duration || timeSec);
-                          setPlayTime(el.currentTime);
-                          if (autoPlay) {
-                            void el.play().then(() => setIsPlaying(true)).catch(() => {});
-                          }
-                        }
-                      }}
-                      onEnded={(e) => {
-                        if (loopEnabled && drillBarTimings.length > 0) {
-                          const startBar = drillBarTimings.find(
-                            (m) => m.measure === loopStartMeasure
-                          );
-                          if (startBar) {
-                            e.currentTarget.currentTime = startBar.startSec;
-                            setPlayTime(startBar.startSec);
-                            void e.currentTarget
-                              .play()
-                              .then(() => setIsPlaying(true))
-                              .catch(() => setIsPlaying(false));
-                            return;
-                          }
-                        }
-                        setIsPlaying(false);
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={handleTogglePlayback}
-                    >
-                      {isPlaying ? <Pause size={14} /> : <Play size={14} />}
-                      {isPlaying
-                        ? "Pause"
-                        : isTakeAudioActive
-                        ? "Replay Take"
-                        : "Preview Sheet"}
-                    </button>
-
-                    <div className="ab-audio-toggle" role="group" aria-label="A/B audio source">
-                      <button
-                        type="button"
-                        aria-pressed={isTakeAudioActive}
-                        className={`ab-audio-btn ${isTakeAudioActive ? "active" : ""}`}
-                        disabled={!activeSession?.audioUrl}
-                        onClick={() => {
-                          setAudioSourceMode("take");
-                          resetAudioTransport();
-                        }}
-                      >
-                        A · My Take
-                      </button>
-                      <button
-                        type="button"
-                        aria-pressed={!isTakeAudioActive}
-                        className={`ab-audio-btn ${!isTakeAudioActive ? "active" : ""}`}
-                        onClick={() => {
-                          setAudioSourceMode("reference");
-                          resetAudioTransport();
-                        }}
-                      >
-                        B · Preview
-                      </button>
-                    </div>
-
-                    {!isTakeAudioActive && (
-                      <>
-                        <div className="ab-audio-toggle" role="group" aria-label="Preview hands">
-                          {(["both", "right", "left"] as const).map((h) => (
-                            <button
-                              key={h}
-                              type="button"
-                              aria-pressed={previewHands === h}
-                              className={`ab-audio-btn ${previewHands === h ? "active" : ""}`}
-                              onClick={() => {
-                                setPreviewHands(h);
-                                resetAudioTransport();
-                              }}
-                            >
-                              {h === "both" ? "Both" : h === "right" ? "RH" : "LH"}
-                            </button>
-                          ))}
-                        </div>
-                        <button
-                          type="button"
-                          aria-pressed={previewApplyOverlays}
-                          className={`toggle-chip ${previewApplyOverlays ? "active" : ""}`}
-                          onClick={() => {
-                            setPreviewApplyOverlays((v) => !v);
-                            resetAudioTransport();
-                          }}
-                          title="Toggle hearing proposed AI Pedal, Dynamics, and Rubato overlays vs raw sheet only"
-                        >
-                          {previewApplyOverlays
-                            ? `AI Pedal/Dyn ON${
-                                previewPlan && previewPlan.usedOverlayPedals > 0
-                                  ? ` (+${previewPlan.usedOverlayPedals})`
-                                  : ""
-                              }`
-                            : "Raw Score"}
-                        </button>
-                      </>
-                    )}
-
-                    {livePreviewBar && !isTakeAudioActive && (
-                      <span className="live-preview-pill mono">
-                        m.{livePreviewBar.measure} · {livePreviewBar.harmonyLabel || "—"} ·{" "}
-                        {livePreviewBar.expectedDynamic || "mf"}
-                        {livePreviewBar.pedalActive && (
-                          <span className="live-pedal-lamp">Ped.</span>
-                        )}
-                      </span>
-                    )}
-
-                    <span className="mono" style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                      {formatClock(playTime)} /{" "}
-                      {formatClock(
-                        audioDuration ||
-                          (isTakeAudioActive && activeSession
-                            ? activeSession.durationSec
-                            : previewPlan?.durationSec || 0)
-                      )}
-                    </span>
-
-                    <input
-                      type="range"
-                      className="transport-scrubber"
-                      min={0}
-                      max={Math.max(
-                        0.1,
-                        audioDuration ||
-                          (isTakeAudioActive && activeSession
-                            ? activeSession.durationSec
-                            : previewPlan?.durationSec || 1)
-                      )}
-                      step={0.05}
-                      value={playTime}
-                      aria-label="Seek audio playback"
-                      onChange={(e) => {
-                        const t = Number(e.target.value);
-                        setPlayTime(t);
-                        if (audioRef.current) audioRef.current.currentTime = t;
-                      }}
-                    />
-
-                    <div style={{ display: "inline-flex", gap: 4 }}>
-                      {[0.7, 0.85, 1.0].map((rate) => (
-                        <button
-                          key={rate}
-                          type="button"
-                          className={`toggle-chip mono ${playbackRate === rate ? "active" : ""}`}
-                          onClick={() => setPlaybackRate(rate)}
-                        >
-                          {rate}x
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </>
-            ) : (
-              <div className="empty-state">
-                <p>No sheet music in library yet. Import a MusicXML or MIDI file to begin.</p>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => setUploadOpen(true)}
-                >
-                  <Plus size={14} />
-                  Import Sheet Music
-                </button>
-              </div>
-            )}
-          </section>
-
-          {/* Right Analysis Inspector */}
-          <AnalysisInspector
-            report={currentReport}
-            selectedMeasure={selectedMeasure}
-            onJumpToMeasure={handleJumpToMeasure}
-            onRunByokCoach={handleRunByokCoach}
-            coachingLoading={coachingLoading}
-            coachingError={coachingError}
-            byokConfigured={byokConfigured}
-            onOpenSettings={() => {
-              setSettingsInitialTab("ai");
-              setSettingsOpen(true);
-            }}
-          />
-        </main>
-      )}
-
-      {/* VIEW 2: SHEET STUDIO (Library, Audio Refinement & Quality Judge, Audio-to-Sheet, Open Catalog) */}
-      {view === "library" && (
-        <SheetStudioView
-          works={works}
-          activeEditionId={activeEdition?.id ?? ""}
-          externalTabSeed={sheetTabSeed}
-          onOpenUpload={() => setUploadOpen(true)}
-          onPracticeEdition={(work, editionId) => {
-            handleSelectWork(work, editionId);
-            setView("studio");
-          }}
-          onDeleteWork={(workId, title) => void handleDeleteWork(workId, title)}
-          onRefreshWorks={async (nextWorkId, nextEdId) => {
-            const refreshed = await fetchWorks();
-            setWorks(refreshed);
-            if (nextWorkId) {
-              const found = refreshed.find((w) => w.id === nextWorkId);
-              if (found) {
-                const resolvedEdId = nextEdId || found.editions[0]?.id || "";
-                setSelectedWorkId(found.id);
-                setGenreOverride(found.genreProfile);
-                setSelectedEditionId(resolvedEdId);
-                setSelectedMeasure(null);
-                setCoachingError(null);
-                resetAudioTransport();
-                const matchingSession =
-                  sessions.find((s) => s.editionId === resolvedEdId) ?? null;
-                setActiveSession(matchingSession);
-                syncLoopFromSession(matchingSession);
-              }
-            }
-          }}
-          onOverlayItemStatus={handleOverlayItemStatus}
-        />
-      )}
-
-      {/* VIEW 3: PRACTICE PROGRESS */}
-      {view === "progress" && (
-        <main className="page-container">
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              alignItems: "flex-end",
-              justifyContent: "space-between",
-              gap: 14,
-            }}
-          >
-            <div>
-              <h2 className="page-title">Practice History</h2>
-              <p style={{ margin: "4px 0 0", color: "var(--ink-secondary)" }}>
-                Track pitch fidelity, dynamic contrast, and sustain pedal clarity across sessions.
-              </p>
-            </div>
-            <select
-              aria-label="Filter progress by piece"
-              className="select"
-              style={{ width: "auto", minWidth: 200, maxWidth: "100%" }}
-              value={trendsEditionFilter}
-              onChange={async (e) => {
-                const edId = e.target.value;
-                setTrendsEditionFilter(edId);
-                try {
-                  const filtered = await fetchPracticeTrends(edId || undefined);
-                  setTrends(filtered);
-                } catch {
-                  // ignore
+          <div key={view} className="page-transition">
+          {/* VIEW 1 & 2: MY SHEETS VAULT & UNIFIED IMPORT MUSIC */}
+          {(view === "library" || view === "import") && (
+            <SheetStudioView
+              mode={view === "import" ? "import" : "library"}
+              works={works}
+              allTags={allTags}
+              selectedTagIds={selectedTagIds}
+              activeEditionId={activeEdition?.id ?? ""}
+              authStatus={authStatus}
+              externalTabSeed={sheetTabSeed}
+              onOpenUpload={() => setUploadOpen(true)}
+              onNavigateMode={(nextMode) => setView(nextMode === "import" ? "import" : "library")}
+              onToggleTagFilter={handleToggleTagFilter}
+              onClearTagFilter={() => setSelectedTagIds([])}
+              onAuthChanged={async () => {
+                const fresh = await fetchAuthMe().catch(() => null);
+                setAuthStatus(fresh);
+                await loadInitialData();
+              }}
+              onOpenSheet={(work, editionId) => {
+                handleSelectWork(work, editionId);
+                setView("sheet");
+              }}
+              onDeleteWork={(workId, title) => handleRequestDeleteWork(workId, title)}
+              onRefreshWorks={async (nextWorkId, nextEdId) => {
+                const [refreshed, freshTags] = await Promise.all([
+                  fetchWorks(),
+                  fetchTags().catch(() => allTags),
+                ]);
+                setWorks(refreshed);
+                setAllTags(freshTags);
+                if (nextWorkId) {
+                  const found = refreshed.find((w) => w.id === nextWorkId);
+                  if (found) {
+                    const resolvedEdId = nextEdId || found.editions[0]?.id || "";
+                    setSelectedWorkId(found.id);
+                    setGenreOverride(found.genreProfile);
+                    setSelectedEditionId(resolvedEdId);
+                    setSelectedMeasure(null);
+                    setCoachingError(null);
+                    resetAudioTransport();
+                    const matchingSession =
+                      sessions.find((s) => s.editionId === resolvedEdId) ?? null;
+                    setActiveSession(matchingSession);
+                    syncLoopFromSession(matchingSession);
+                  }
                 }
               }}
-            >
-              <option value="">All Repertoire Pieces</option>
-              {works.flatMap((w) =>
-                w.editions.map((ed) => (
-                  <option key={ed.id} value={ed.id}>
-                    {w.title} — {ed.label}
-                  </option>
-                ))
-              )}
-            </select>
-          </div>
-
-          {trends && trends.summary.totalSessions > 0 && (
-            <>
-              <div className="kpi-row">
-                <div className="surface-panel" style={{ padding: 16 }}>
-                  <div className="section-label">Total Sessions</div>
-                  <div className="mono" style={{ fontSize: 28, fontWeight: 600, marginTop: 4 }}>
-                    {trends.summary.totalSessions}
-                  </div>
-                </div>
-                <div className="surface-panel" style={{ padding: 16 }}>
-                  <div className="section-label">Average Score</div>
-                  <div className="mono" style={{ fontSize: 28, fontWeight: 600, marginTop: 4 }}>
-                    {Math.round(trends.summary.averageOverall)}
-                  </div>
-                </div>
-                <div className="surface-panel" style={{ padding: 16 }}>
-                  <div className="section-label">Latest Take</div>
-                  <div className="mono" style={{ fontSize: 28, fontWeight: 600, marginTop: 4 }}>
-                    {Math.round(trends.summary.latestOverall)}
-                  </div>
-                </div>
-                <div className="surface-panel" style={{ padding: 16 }}>
-                  <div className="section-label">Progress Delta</div>
-                  <div
-                    className="mono"
-                    style={{
-                      fontSize: 28,
-                      fontWeight: 600,
-                      marginTop: 4,
-                      color:
-                        trends.summary.deltaOverall >= 0
-                          ? "var(--tone-good)"
-                          : "var(--tone-bad)",
-                    }}
-                  >
-                    {trends.summary.deltaOverall >= 0 ? "+" : ""}
-                    {trends.summary.deltaOverall}
-                  </div>
-                </div>
-              </div>
-
-              <ProgressTrendChart points={trends.points} />
-            </>
+            />
           )}
 
-          {sessions.length === 0 ? (
-            <div className="surface-panel empty-state">
-              <p>
-                No practice sessions recorded yet. Open Practice Studio to record or run a Demo
-                Take.
-              </p>
-              <button type="button" className="btn btn-primary" onClick={() => setView("studio")}>
-                Go to Practice Studio
-              </button>
-            </div>
-          ) : (
-            <div className="surface-panel" style={{ overflowX: "auto" }}>
-              <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left" }}>
-                <thead>
-                  <tr
-                    style={{
-                      borderBottom: "1px solid var(--border-hairline)",
-                      fontSize: 12,
-                      color: "var(--ink-muted)",
-                    }}
+          {/* VIEW 2: SHEET VIEW (Full-Width Engraved Score Reading, Concert Grand Playback, Overlays, AI) */}
+          {view === "sheet" && (
+            <main className="sheet-page-container">
+              {activeWork && activeEdition ? (
+                <>
+                  <div className="sheet-page-header" style={{ alignItems: "center" }}>
+                    <div className="sheet-page-title-block" style={{ gap: 6 }}>
+                      <div className="sheet-breadcrumb-row">
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => setView("library")}
+                          style={{ paddingLeft: 4 }}
+                        >
+                          <ArrowLeft size={14} />
+                          Sheets
+                        </button>
+                        {activeWork.editions.length > 1 && (
+                          <div className="edition-chip-row" style={{ marginTop: 0 }}>
+                            {activeWork.editions.map((ed) => (
+                              <button
+                                key={ed.id}
+                                type="button"
+                                className={`edition-chip ${
+                                  activeEdition.id === ed.id ? "active" : ""
+                                }`}
+                                onClick={() => handleSelectWork(activeWork, ed.id)}
+                              >
+                                {ed.label}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <TagPicker
+                        work={activeWork}
+                        allTags={allTags}
+                        onWorkAndTagsUpdated={(updatedWork, updatedTags) => {
+                          setWorks((prev) =>
+                            prev.map((w) => (w.id === updatedWork.id ? updatedWork : w))
+                          );
+                          setAllTags(updatedTags);
+                        }}
+                        onTagsOnlyUpdated={(updatedTags) => {
+                          setAllTags(updatedTags);
+                          void fetchWorks().then(setWorks);
+                        }}
+                        onTagFilterClick={(tagId) => {
+                          setSelectedTagIds([tagId]);
+                          setView("library");
+                        }}
+                      />
+                    </div>
+
+                    <div className="sheet-page-actions">
+                      <div className="nav-segmented" role="tablist" aria-label="Sheet mode">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected
+                          className="nav-seg-btn active"
+                          onClick={() => setView("sheet")}
+                        >
+                          <FileMusic size={13.5} />
+                          Score
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={false}
+                          className="nav-seg-btn"
+                          onClick={() => setView("practice")}
+                        >
+                          <AudioWaveform size={13.5} />
+                          Practice
+                        </button>
+                      </div>
+
+                      <a
+                        className="btn btn-sm"
+                        href={getEditionMusicXmlDownloadUrl(activeEdition.id)}
+                        download
+                        title="Download MusicXML"
+                      >
+                        <Download size={13.5} />
+                        XML
+                      </a>
+                    </div>
+                  </div>
+
+                  {studioNotice && (
+                    <div className="alert-banner info">
+                      <span style={{ flex: "1 1 240px" }}>{studioNotice}</span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ flexShrink: 0 }}
+                        onClick={() => setStudioNotice(null)}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
+
+                  {audioError && (
+                    <div className="alert-banner error" role="alert">
+                      <span className="alert-banner-msg">
+                        <AlertCircle size={14} style={{ flexShrink: 0 }} />
+                        <span>{audioError}</span>
+                      </span>
+                      <div className="alert-banner-actions">
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => {
+                            setAudioError(null);
+                            setConcertSamplerFailed(false);
+                            void playGrandAt(playTime);
+                          }}
+                        >
+                          <RefreshCw size={12} />
+                          Retry Audio
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-icon"
+                          aria-label="Dismiss audio error"
+                          onClick={() => setAudioError(null)}
+                        >
+                          <X size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Full-width Engraved Sheet Music with Sleek Sticky Top Playback Bar */}
+                  <ScoreViewer
+                    workTitle={activeWork.title}
+                    composer={activeWork.composer}
+                    edition={activeEdition}
+                    musicXml={musicXml}
+                    loadingXml={loadingXml}
+                    zoom={scoreZoom}
+                    fullscreen={scoreFullscreen}
+                    onToggleFullscreen={() => setScoreFullscreen((v) => !v)}
+                    topBar={renderTopPlaybackBar(false)}
+                    playTime={playTime}
+                    isPlaying={isPlaying}
+                    measureTimings={previewPlan?.measureTimings}
+                    onSeekTime={(sec) => handleScrub(sec)}
+                  />
+                </>
+              ) : (
+                <div className="surface-panel empty-state">
+                  <p>Select a sheet from your vault or import a MusicXML / MIDI score.</p>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setView("library")}
                   >
-                    <th style={{ padding: "8px 10px" }}>Piece</th>
-                    <th style={{ padding: "8px 10px" }}>Overall</th>
-                    <th style={{ padding: "8px 10px" }}>Pitch</th>
-                    <th style={{ padding: "8px 10px" }}>Rhythm</th>
-                    <th style={{ padding: "8px 10px" }}>Dynamics</th>
-                    <th style={{ padding: "8px 10px" }}>Pedal</th>
-                    <th style={{ padding: "8px 10px" }}>Source</th>
-                    <th style={{ padding: "8px 10px" }}></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {sessions.map((s) => (
-                    <tr
-                      key={s.id}
-                      style={{ borderBottom: "1px solid var(--border-hairline)", fontSize: 13 }}
-                    >
-                      <td style={{ padding: "10px" }}>
-                        <div style={{ fontWeight: 600 }}>{s.workTitle}</div>
-                        <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                          {s.editionLabel} · {scoreTierLabel(s.overallScore)}
-                        </div>
-                      </td>
-                      <td style={{ padding: "10px" }} className="mono">
-                        <span className={`badge badge-${scoreTone(s.overallScore)}`}>
-                          {Math.round(s.overallScore)}
+                    <BookOpen size={14} />
+                    Open My Sheets
+                  </button>
+                </div>
+              )}
+            </main>
+          )}
+
+          {/* VIEW 3: PRACTICE & RATE (Dedicated Audio Recording, A/B Comparison, 6-Axis Performance Rating) */}
+          {view === "practice" && (
+            <main className="practice-layout">
+              <section className="stage-center">
+                {activeWork && activeEdition ? (
+                  <>
+                    <div className="piece-header" style={{ alignItems: "center" }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => setView("library")}
+                        style={{ paddingLeft: 4 }}
+                      >
+                        <ArrowLeft size={14} />
+                        Sheets
+                      </button>
+
+                      <div className="nav-segmented" role="tablist" aria-label="Sheet mode">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={false}
+                          className="nav-seg-btn"
+                          onClick={() => setView("sheet")}
+                        >
+                          <FileMusic size={13.5} />
+                          Score
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected
+                          className="nav-seg-btn active"
+                          onClick={() => setView("practice")}
+                        >
+                          <AudioWaveform size={13.5} />
+                          Practice
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Capture Action Bar */}
+                    <div className="capture-toolbar">
+                      <div className="capture-actions">
+                        <button
+                          type="button"
+                          className={`btn ${capture.isRecordingMic ? "btn-record" : "btn-primary"}`}
+                          onClick={handleMicToggle}
+                          disabled={analyzing || capture.isRecordingMidi}
+                        >
+                          {capture.isRecordingMic ? <Square size={14} /> : <Mic size={14} />}
+                          {capture.isRecordingMic
+                            ? `Stop Mic (${formatClock(capture.elapsedSec)})`
+                            : "Record Mic"}
+                        </button>
+
+                        <button
+                          type="button"
+                          className={`btn ${capture.isRecordingMidi ? "btn-record" : ""}`}
+                          onClick={handleMidiToggle}
+                          disabled={analyzing || capture.isRecordingMic}
+                          title={
+                            capture.midiInputs.length > 0
+                              ? `Connected MIDI: ${capture.midiInputs.join(", ")}`
+                              : "Connect USB or Bluetooth MIDI piano"
+                          }
+                        >
+                          {capture.isRecordingMidi ? <Square size={14} /> : <Keyboard size={14} />}
+                          {capture.isRecordingMidi
+                            ? `Stop MIDI (${capture.midiEventCount} ev)`
+                            : capture.midiInputs.length > 0
+                            ? "Record MIDI"
+                            : "MIDI"}
+                        </button>
+
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => audioFileInputRef.current?.click()}
+                          disabled={analyzing || capture.isRecordingMic}
+                        >
+                          <FileAudio size={14} />
+                          Upload Audio / MIDI
+                        </button>
+                        <input
+                          ref={audioFileInputRef}
+                          type="file"
+                          accept=".wav,.webm,.mp3,.m4a,.ogg,.mid,.midi"
+                          style={{ display: "none" }}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) void handleAudioFileUpload(f);
+                            e.target.value = "";
+                          }}
+                        />
+
+                        {analyzing && (
+                          <span
+                            className="badge"
+                            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                          >
+                            <Loader2 size={13} className="spin" />
+                            Analyzing take...
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {audioError && (
+                      <div className="alert-banner error" role="alert">
+                        <span className="alert-banner-msg">
+                          <AlertCircle size={14} style={{ flexShrink: 0 }} />
+                          <span>{audioError}</span>
                         </span>
-                      </td>
-                      <td style={{ padding: "10px" }} className="mono">
-                        {Math.round(s.scores.pitch ?? 0)}
-                      </td>
-                      <td style={{ padding: "10px" }} className="mono">
-                        {Math.round(s.scores.rhythm ?? 0)}
-                      </td>
-                      <td style={{ padding: "10px" }} className="mono">
-                        {Math.round(s.scores.dynamics ?? 0)}
-                      </td>
-                      <td style={{ padding: "10px" }} className="mono">
-                        {Math.round(s.scores.pedal ?? 0)}
-                      </td>
-                      <td style={{ padding: "10px", fontSize: 12, color: "var(--ink-secondary)" }}>
-                        {inputSourceLabel(s.inputSource)}
-                      </td>
-                      <td style={{ padding: "10px", textAlign: "right", whiteSpace: "nowrap" }}>
-                        <div style={{ display: "inline-flex", gap: 6 }}>
+                        <div className="alert-banner-actions">
                           <button
                             type="button"
                             className="btn btn-sm"
-                            onClick={() => handleSelectSession(s, true)}
+                            onClick={() => {
+                              setAudioError(null);
+                              if (useGrandSampler) {
+                                void playGrandAt(playTime);
+                              } else {
+                                seekHtmlAudioSafely(playTime, true);
+                              }
+                            }}
                           >
-                            Inspect
+                            <RefreshCw size={12} />
+                            Retry Audio
                           </button>
                           <button
                             type="button"
                             className="btn btn-ghost btn-icon"
-                            aria-label="Delete session"
-                            onClick={() => void handleDeleteSession(s.id)}
+                            aria-label="Dismiss audio error"
+                            onClick={() => setAudioError(null)}
                           >
-                            <Trash2 size={14} />
+                            <X size={13} />
                           </button>
                         </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                      </div>
+                    )}
+
+                    {/* Score with Sleek Top Playback Bar */}
+                    <ScoreViewer
+                      workTitle={activeWork.title}
+                      composer={activeWork.composer}
+                      edition={activeEdition}
+                      musicXml={musicXml}
+                      loadingXml={loadingXml}
+                      zoom={scoreZoom}
+                      fullscreen={scoreFullscreen}
+                      onToggleFullscreen={() => setScoreFullscreen((v) => !v)}
+                      topBar={renderTopPlaybackBar(true)}
+                      playTime={playTime}
+                      isPlaying={isPlaying}
+                      measureTimings={previewPlan?.measureTimings}
+                      onSeekTime={(sec) => handleScrub(sec)}
+                    />
+                  </>
+                ) : (
+                  <div className="empty-state">
+                    <p>Open a sheet from your vault first to practice and rate your audio.</p>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => setView("library")}
+                    >
+                      <BookOpen size={14} />
+                      Browse My Sheets
+                    </button>
+                  </div>
+                )}
+              </section>
+
+              {/* Dedicated 6-Axis Performance Rating & Piano Coach Inspector */}
+              <AnalysisInspector
+                report={currentReport}
+                selectedMeasure={selectedMeasure}
+                onJumpToMeasure={handleJumpToMeasure}
+                onRunByokCoach={handleRunByokCoach}
+                coachingLoading={coachingLoading}
+                coachingError={coachingError}
+                byokConfigured={byokConfigured}
+                analyzing={analyzing}
+                onTrySampleTake={() => void handleDemoTake()}
+                onOpenSettings={() => {
+                  setSettingsInitialTab("ai");
+                  setSettingsOpen(true);
+                }}
+              />
+            </main>
           )}
-        </main>
-      )}
+          </div>
         </div>
 
         <AiSidePanel
@@ -1802,13 +1768,35 @@ export function App() {
           activeSession={activeSession}
           settings={settings}
           byokConfigured={byokConfigured}
-          externalPromptSeed={aiPromptSeed}
+          externalPromptSeed={null}
           onOpenAiSettings={() => {
             setSettingsInitialTab("ai");
             setSettingsOpen(true);
           }}
           onJumpToMeasure={handleJumpAiMeasure}
           onExecuteAction={handleExecuteAiAction}
+          onEditionsMutated={(mutatedIds) => {
+            const knownEdIds = new Set(works.flatMap((w) => w.editions.map((e) => e.id)));
+            void Promise.all([fetchWorks(), fetchTags().catch(() => allTags)]).then(
+              ([refreshed, freshTags]) => {
+                setWorks(refreshed);
+                setAllTags(freshTags);
+                setPreviewRevision((v) => v + 1);
+                const createdId = mutatedIds.find((id) => !knownEdIds.has(id));
+                if (createdId) {
+                  const parent = refreshed.find((w) => w.editions.some((e) => e.id === createdId));
+                  if (parent) {
+                    handleSelectWork(parent, createdId);
+                    setView("sheet");
+                    setStudioNotice(
+                      `Opened "${parent.title}" (${parent.editions.find((e) => e.id === createdId)?.measureCount ?? 0} bars).`
+                    );
+                    return;
+                  }
+                }
+              }
+            );
+          }}
         />
       </div>
 
@@ -1816,6 +1804,7 @@ export function App() {
         <SettingsModal
           settings={settings}
           storageInfo={storageInfo}
+          authStatus={authStatus}
           initialTab={settingsInitialTab}
           onSave={handleSaveSettings}
           onClose={() => setSettingsOpen(false)}
@@ -1832,7 +1821,62 @@ export function App() {
         />
       )}
 
-      <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      {pendingDeleteWork && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-delete-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !deletingWork) setPendingDeleteWork(null);
+          }}
+        >
+          <div className="modal-card" style={{ width: "min(420px, 100%)" }}>
+            <div className="modal-header">
+              <h2
+                id="confirm-delete-title"
+                style={{ margin: 0, fontSize: 16, fontWeight: 600, letterSpacing: "-0.01em" }}
+              >
+                Remove Sheet
+              </h2>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon"
+                disabled={deletingWork}
+                onClick={() => setPendingDeleteWork(null)}
+                aria-label="Cancel removal"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-content" style={{ padding: "16px 20px" }}>
+              <p style={{ margin: 0, fontSize: 13.5, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
+                Remove <strong style={{ color: "var(--ink-primary)" }}>{pendingDeleteWork.title}</strong>{" "}
+                from your sheet vault? This cannot be undone.
+              </p>
+            </div>
+            <div className="modal-footer" style={{ justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className="btn"
+                disabled={deletingWork}
+                onClick={() => setPendingDeleteWork(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-record"
+                disabled={deletingWork}
+                onClick={() => void handleConfirmDeleteWork()}
+              >
+                {deletingWork ? <Loader2 size={14} className="spin" /> : null}
+                {deletingWork ? "Removing..." : "Remove"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

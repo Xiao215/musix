@@ -1,147 +1,482 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Check,
+  ChevronDown,
   Cpu,
   Eye,
   EyeOff,
-  FileMusic,
-  HardDrive,
+  Keyboard,
   Loader2,
+  LogIn,
   Mic,
   RefreshCw,
   SlidersHorizontal,
   X,
 } from "lucide-react";
 import {
-  AI_PROVIDER_CATALOG,
-  GENRE_PROFILES,
-  getProviderPreset,
   probeAvailableModels,
   type AiProviderPresetId,
   type AppSettings,
   type SettingsTabId,
 } from "@musix/music-core";
-import type { StorageInfo } from "../api/client";
+import type { AuthStatus, StorageInfo } from "../api/client";
 
 interface SettingsModalProps {
   settings: AppSettings;
   storageInfo: StorageInfo | null;
+  authStatus?: AuthStatus | null;
   initialTab?: SettingsTabId;
   onSave: (next: AppSettings) => Promise<void>;
   onClose: () => void;
 }
 
 const TABS: Array<{ id: SettingsTabId; label: string; icon: typeof Cpu }> = [
-  { id: "ai", label: "AI & Models", icon: Cpu },
-  { id: "coach", label: "Coach & Grading", icon: SlidersHorizontal },
-  { id: "audio", label: "Audio & MIDI", icon: Mic },
-  { id: "sheet", label: "Sheet Studio", icon: FileMusic },
-  { id: "storage", label: "Storage & B2", icon: HardDrive },
+  { id: "general", label: "General", icon: SlidersHorizontal },
+  { id: "ai", label: "AI", icon: Cpu },
+  { id: "practice", label: "Practice", icon: Mic },
+  { id: "shortcuts", label: "Shortcuts", icon: Keyboard },
 ];
+
+const SHORTCUT_ITEMS: Array<{ keys: string[]; label: string }> = [
+  { keys: ["Space"], label: "Play / Pause" },
+  { keys: ["F"], label: "Full-screen sheet" },
+  { keys: ["J"], label: "Seek back 2s" },
+  { keys: ["L"], label: "Seek forward 2s" },
+  { keys: ["A"], label: "Listen to My Take (Practice)" },
+  { keys: ["B"], label: "Listen to Piano (Practice)" },
+  { keys: ["1"], label: "Sheets" },
+  { keys: ["2"], label: "Import" },
+  { keys: ["P"], label: "Switch Score / Practice" },
+  { keys: ["Ctrl", "I"], label: "Toggle AI panel (or Cmd+I)" },
+  { keys: ["?"], label: "Shortcuts" },
+  { keys: ["Esc"], label: "Close panel or full-screen" },
+];
+
+function inferProviderPreset(baseUrl: string): AiProviderPresetId {
+  const u = baseUrl.trim().toLowerCase();
+  if (u.includes("api.anthropic.com")) return "anthropic";
+  if (u.includes("generativelanguage.googleapis.com")) return "gemini";
+  if (u.includes("openrouter.ai")) return "openrouter";
+  if (u.includes("api.openai.com")) return "openai";
+  if (u.includes(":11434")) return "ollama";
+  if (u.includes("127.0.0.1") || u.includes("localhost") || u.includes(".ts.net")) {
+    return "local_bridge";
+  }
+  return "custom";
+}
+
+interface ModelComboboxProps {
+  id: string;
+  value: string;
+  models: string[];
+  placeholder: string;
+  ariaLabel: string;
+  allowSameAsPrimary?: boolean;
+  primaryModel?: string;
+  onChange: (value: string, immediate?: boolean) => void;
+}
+
+function ModelCombobox({
+  id,
+  value,
+  models,
+  placeholder,
+  ariaLabel,
+  allowSameAsPrimary = false,
+  primaryModel,
+  onChange,
+}: ModelComboboxProps) {
+  const [open, setOpen] = useState(false);
+  const [filterActive, setFilterActive] = useState(false);
+  const [menuPos, setMenuPos] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+  } | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  const computePos = useCallback(() => {
+    const el = rootRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    const gap = 4;
+    const margin = 10;
+    const spaceBelow = Math.max(80, window.innerHeight - rect.bottom - gap - margin);
+    const spaceAbove = Math.max(80, rect.top - gap - margin);
+    const up = spaceBelow < 160 && spaceAbove > spaceBelow;
+    return up
+      ? {
+          bottom: window.innerHeight - rect.top + gap,
+          left: rect.left,
+          width: rect.width,
+          maxHeight: Math.min(220, spaceAbove),
+        }
+      : {
+          top: rect.bottom + gap,
+          left: rect.left,
+          width: rect.width,
+          maxHeight: Math.min(220, spaceBelow),
+        };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setMenuPos(null);
+      return;
+    }
+    setMenuPos(computePos());
+  }, [open, computePos]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocDown = (e: MouseEvent) => {
+      const t = e.target as Node | null;
+      if (rootRef.current?.contains(t) || menuRef.current?.contains(t)) return;
+      setOpen(false);
+      setFilterActive(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+        setFilterActive(false);
+      }
+    };
+    const onReposition = () => setMenuPos(computePos());
+    document.addEventListener("mousedown", onDocDown);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("resize", onReposition);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("resize", onReposition);
+    };
+  }, [open, computePos]);
+
+  const trimmed = value.trim();
+  const query = filterActive ? trimmed.toLowerCase() : "";
+  const filteredModels = useMemo(() => {
+    if (!query) return models;
+    return models.filter((m) => m.toLowerCase().includes(query));
+  }, [models, query]);
+
+  const hasDropdown = models.length > 0 || allowSameAsPrimary;
+
+  return (
+    <div ref={rootRef} className="model-combobox">
+      <div className={`model-combobox-wrap ${open ? "open" : ""}`}>
+        <input
+          ref={inputRef}
+          id={id}
+          type="text"
+          className="model-combobox-input mono"
+          aria-label={ariaLabel}
+          placeholder={placeholder}
+          value={value}
+          onFocus={() => {
+            if (hasDropdown) {
+              setOpen(true);
+              setFilterActive(false);
+            }
+          }}
+          onChange={(e) => {
+            onChange(e.target.value, false);
+            if (hasDropdown) {
+              setOpen(true);
+              setFilterActive(true);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && open) {
+              if (filteredModels.length === 1 && filterActive) {
+                onChange(filteredModels[0]!, true);
+              }
+              setOpen(false);
+              setFilterActive(false);
+            } else if (e.key === "ArrowDown" && hasDropdown && !open) {
+              e.preventDefault();
+              setOpen(true);
+              setFilterActive(false);
+            }
+          }}
+        />
+        {hasDropdown && (
+          <button
+            type="button"
+            className="model-combobox-chevron"
+            aria-label={`Show ${ariaLabel} options`}
+            tabIndex={-1}
+            onClick={() => {
+              setOpen((prev) => {
+                const next = !prev;
+                if (next) {
+                  setFilterActive(false);
+                  inputRef.current?.focus();
+                }
+                return next;
+              });
+            }}
+          >
+            <ChevronDown
+              size={14}
+              style={{
+                transform: open ? "rotate(180deg)" : "none",
+                transition: "transform 130ms ease",
+              }}
+            />
+          </button>
+        )}
+      </div>
+
+      {open &&
+        hasDropdown &&
+        menuPos &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="listbox"
+            aria-label={ariaLabel}
+            className="model-combobox-menu"
+            style={{
+              position: "fixed",
+              top: menuPos.top,
+              bottom: menuPos.bottom,
+              left: menuPos.left,
+              width: menuPos.width,
+              maxHeight: menuPos.maxHeight,
+              zIndex: 1200,
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {allowSameAsPrimary && (
+              <>
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={!trimmed}
+                  className={`model-combobox-item ${!trimmed ? "selected" : ""}`}
+                  onClick={() => {
+                    onChange("", true);
+                    setOpen(false);
+                    setFilterActive(false);
+                  }}
+                >
+                  <span className="model-combobox-check">
+                    {!trimmed ? <Check size={12} /> : null}
+                  </span>
+                  <span style={{ flex: 1, textAlign: "left" }}>Same as Model</span>
+                  {primaryModel?.trim() && (
+                    <span className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                      {primaryModel.trim()}
+                    </span>
+                  )}
+                </button>
+                {filteredModels.length > 0 && <div className="model-combobox-divider" />}
+              </>
+            )}
+
+            {filteredModels.length === 0 ? (
+              <div style={{ padding: "8px 10px", fontSize: 12, color: "var(--ink-muted)" }}>
+                No matching models
+              </div>
+            ) : (
+              filteredModels.map((m) => {
+                const selected = m === trimmed;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    className={`model-combobox-item mono ${selected ? "selected" : ""}`}
+                    onClick={() => {
+                      onChange(m, true);
+                      setOpen(false);
+                      setFilterActive(false);
+                    }}
+                  >
+                    <span className="model-combobox-check">
+                      {selected ? <Check size={12} /> : null}
+                    </span>
+                    <span
+                      style={{
+                        flex: 1,
+                        textAlign: "left",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                    >
+                      {m}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>,
+          document.body
+        )}
+    </div>
+  );
+}
 
 export function SettingsModal({
   settings,
   storageInfo,
-  initialTab = "ai",
+  authStatus,
+  initialTab = "general",
   onSave,
   onClose,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<SettingsTabId>(initialTab);
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [showApiKey, setShowApiKey] = useState(false);
-  const [showB2Key, setShowB2Key] = useState(false);
-  const [probing, setProbing] = useState(false);
+
   const [models, setModels] = useState<string[]>([]);
-  const [probeStatus, setProbeStatus] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
+  const [probing, setProbing] = useState(false);
+  const [probeError, setProbeError] = useState<string | null>(null);
+
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [saveError, setSaveError] = useState<string | null>(null);
+
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const dirtyRef = useRef(false);
+  const debounceRef = useRef<number | null>(null);
+  const savedHideRef = useRef<number | null>(null);
+
+  const persistNow = useCallback(
+    async (next: AppSettings) => {
+      if (debounceRef.current !== null) {
+        window.clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+      }
+      dirtyRef.current = false;
+      setSaveState("saving");
+      setSaveError(null);
+      try {
+        await onSave(next);
+        setSaveState("saved");
+        if (savedHideRef.current !== null) window.clearTimeout(savedHideRef.current);
+        savedHideRef.current = window.setTimeout(() => setSaveState("idle"), 1500);
+      } catch (err) {
+        setSaveState("error");
+        setSaveError(err instanceof Error ? err.message : "Failed to save settings.");
+      }
+    },
+    [onSave]
+  );
+
+  const updateDraft = useCallback(
+    (updater: (prev: AppSettings) => AppSettings, immediate = false) => {
+      setDraft((prev) => {
+        const next = updater(prev);
+        draftRef.current = next;
+        dirtyRef.current = true;
+        if (immediate) {
+          void persistNow(next);
+        } else {
+          if (debounceRef.current !== null) window.clearTimeout(debounceRef.current);
+          debounceRef.current = window.setTimeout(() => {
+            void persistNow(draftRef.current);
+          }, 400);
+        }
+        return next;
+      });
+    },
+    [persistNow]
+  );
+
+  const handleClose = useCallback(() => {
+    if (dirtyRef.current) {
+      void persistNow(draftRef.current);
+    }
+    onClose();
+  }, [onClose, persistNow]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") handleClose();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (debounceRef.current !== null) window.clearTimeout(debounceRef.current);
+      if (savedHideRef.current !== null) window.clearTimeout(savedHideRef.current);
+    };
+  }, [handleClose]);
 
-  const applyPreset = (presetId: AiProviderPresetId) => {
-    const preset = getProviderPreset(presetId);
-    setDraft((prev) => ({
-      ...prev,
-      ai: {
-        ...prev.ai,
-        providerPreset: presetId,
-        baseUrl: preset.defaultBaseUrl || prev.ai.baseUrl,
-        coachModel: preset.defaultCoachModel || prev.ai.coachModel,
-        visionModel: preset.defaultVisionModel || prev.ai.visionModel,
-        audioModel: preset.defaultAudioModel,
-      },
-    }));
-    setProbeStatus(null);
-  };
-
-  const handleProbeModels = async () => {
+  const fetchModels = useCallback(async (target: AppSettings) => {
+    if (!target.ai.baseUrl.trim()) {
+      setModels([]);
+      setProbeError(null);
+      return;
+    }
     setProbing(true);
-    setProbeStatus(null);
-    const res = await probeAvailableModels(draft);
+    setProbeError(null);
+    const res = await probeAvailableModels(target);
     setProbing(false);
     if (res.reachable) {
       setModels(res.models);
-      setProbeStatus(
-        res.models.length > 0
-          ? `Connected · ${res.models.length} models discovered`
-          : "Connected · endpoint reachable"
-      );
+      setProbeError(null);
     } else {
       setModels([]);
-      setProbeStatus(res.error ? `Unreachable (${res.error})` : "Endpoint unreachable");
+      setProbeError(res.error || "Endpoint unreachable");
     }
-  };
+  }, []);
 
-  const handleSave = async () => {
-    setSaving(true);
-    setSaveError(null);
-    try {
-      await onSave(draft);
-      onClose();
-    } catch (err) {
-      setSaveError(err instanceof Error ? err.message : "Failed to save settings.");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const activePreset = getProviderPreset(draft.ai.providerPreset);
+  // Auto-discover available models whenever the AI tab is opened or endpoint/key changes
+  useEffect(() => {
+    if (tab !== "ai" || !draft.ai.baseUrl.trim()) return;
+    const timer = window.setTimeout(() => {
+      void fetchModels(draftRef.current);
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [tab, draft.ai.baseUrl, draft.ai.apiKey, fetchModels]);
 
   return (
     <div
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Musix Settings"
+      aria-label="Settings"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) handleClose();
       }}
     >
-      <div className="modal-card">
-        <div className="modal-header">
-          <div>
-            <h2 style={{ margin: 0, fontSize: 17, fontWeight: 600 }}>Studio Settings</h2>
-            <p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--ink-muted)" }}>
-              Bring your own AI API key (Gemini, Claude, OpenAI, Ollama, CLI Bridge) and Backblaze B2 storage.
-            </p>
+      <div className="modal-card" style={{ width: "min(680px, 100%)" }}>
+        <div className="modal-header" style={{ padding: "14px 18px" }}>
+          <h2 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>Settings</h2>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+            {saveState === "saving" && (
+              <span className="settings-saved-pill">
+                <Loader2 size={11.5} className="spin" />
+                Saving
+              </span>
+            )}
+            {saveState === "saved" && (
+              <span className="settings-saved-pill saved">
+                <Check size={11.5} strokeWidth={2.5} />
+                Saved
+              </span>
+            )}
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              onClick={handleClose}
+              aria-label="Close settings"
+            >
+              <X size={16} />
+            </button>
           </div>
-          <button
-            type="button"
-            className="btn btn-ghost btn-icon"
-            onClick={onClose}
-            aria-label="Close settings"
-          >
-            <X size={16} />
-          </button>
         </div>
 
-        <div className="modal-body">
+        <div className="modal-body" style={{ minHeight: 380 }}>
           <nav className="modal-nav" aria-label="Settings sections">
             {TABS.map((t) => {
               const Icon = t.icon;
@@ -161,28 +496,75 @@ export function SettingsModal({
 
           <div className="modal-content">
             {saveError && <div className="alert-banner error">{saveError}</div>}
-            {tab === "ai" && (
+
+            {tab === "general" && (
               <>
                 <div className="field-group">
-                  <label className="field-label">AI Provider Preset</label>
-                  <div className="preset-grid">
-                    {AI_PROVIDER_CATALOG.map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        className={`preset-card ${
-                          draft.ai.providerPreset === p.id ? "active" : ""
-                        }`}
-                        onClick={() => applyPreset(p.id)}
-                      >
-                        <span style={{ fontSize: 13, fontWeight: 600 }}>{p.shortLabel}</span>
-                        <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>{p.badge}</span>
-                      </button>
-                    ))}
+                  <label className="field-label">Account &amp; Sync</label>
+                  <div
+                    className="surface-panel"
+                    style={{
+                      padding: "12px 14px",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: 13 }}>
+                        {authStatus?.user ? authStatus.user.name : "Not signed in"}
+                      </div>
+                      <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+                        {authStatus?.user
+                          ? authStatus.user.email
+                          : "Sign in with Google to sync sheets across devices."}
+                      </div>
+                    </div>
+                    {!authStatus?.user && authStatus?.googleOAuthConfigured && (
+                      <a href="/api/auth/google/login" className="btn btn-primary btn-sm">
+                        <LogIn size={13} />
+                        Sign in
+                      </a>
+                    )}
                   </div>
-                  <span className="field-hint">{activePreset.description}</span>
                 </div>
 
+                <div className="field-group">
+                  <label className="field-label" htmlFor="default-zoom">
+                    Default Sheet Zoom ({Math.round(draft.sheet.defaultZoom * 100)}%)
+                  </label>
+                  <input
+                    id="default-zoom"
+                    type="range"
+                    min={0.6}
+                    max={1.4}
+                    step={0.05}
+                    value={draft.sheet.defaultZoom}
+                    onChange={(e) =>
+                      updateDraft(
+                        (prev) => ({
+                          ...prev,
+                          sheet: { ...prev.sheet, defaultZoom: Number(e.target.value) },
+                        }),
+                        true
+                      )
+                    }
+                  />
+                </div>
+
+                {storageInfo && (
+                  <div className="field-group">
+                    <label className="field-label">Local Library Path</label>
+                    <span className="field-hint mono">{storageInfo.bucket}</span>
+                  </div>
+                )}
+              </>
+            )}
+
+            {tab === "ai" && (
+              <>
                 <div className="field-group">
                   <label className="field-label" htmlFor="ai-base-url">
                     API Base URL
@@ -191,13 +573,18 @@ export function SettingsModal({
                     id="ai-base-url"
                     className="input mono"
                     value={draft.ai.baseUrl}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      updateDraft((prev) => ({
                         ...prev,
-                        ai: { ...prev.ai, baseUrl: e.target.value },
-                      }))
-                    }
-                    placeholder="https://generativelanguage.googleapis.com/v1beta/openai"
+                        ai: {
+                          ...prev.ai,
+                          baseUrl: val,
+                          providerPreset: inferProviderPreset(val),
+                        },
+                      }));
+                    }}
+                    placeholder="https://api.openai.com/v1"
                   />
                 </div>
 
@@ -212,12 +599,12 @@ export function SettingsModal({
                       type={showApiKey ? "text" : "password"}
                       value={draft.ai.apiKey}
                       onChange={(e) =>
-                        setDraft((prev) => ({
+                        updateDraft((prev) => ({
                           ...prev,
                           ai: { ...prev.ai, apiKey: e.target.value },
                         }))
                       }
-                      placeholder={activePreset.apiKeyPlaceholder}
+                      placeholder="sk-..."
                     />
                     <button
                       type="button"
@@ -228,120 +615,93 @@ export function SettingsModal({
                       {showApiKey ? <EyeOff size={15} /> : <Eye size={15} />}
                     </button>
                   </div>
-                  <span className="field-hint">
-                    Stored locally with 0600 permissions and routed through the SSRF-hardened proxy.
-                  </span>
                 </div>
 
                 <div className="field-group">
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                    }}
-                  >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                     <label className="field-label" htmlFor="ai-coach-model">
-                      Coach & Score QA Model
+                      Model
                     </label>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={handleProbeModels}
-                      disabled={probing}
-                    >
-                      {probing ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
-                      Discover Models
-                    </button>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      {probing ? (
+                        <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>Loading...</span>
+                      ) : probeError ? (
+                        <span style={{ fontSize: 11.5, color: "var(--tone-bad)" }}>{probeError}</span>
+                      ) : models.length > 0 ? (
+                        <span className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                          {models.length} available
+                        </span>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-icon"
+                        style={{ width: 24, height: 24 }}
+                        onClick={() => void fetchModels(draft)}
+                        disabled={probing}
+                        aria-label="Refresh available models"
+                        title="Refresh available models"
+                      >
+                        {probing ? <Loader2 size={12.5} className="spin" /> : <RefreshCw size={12.5} />}
+                      </button>
+                    </div>
                   </div>
-                  <input
+                  <ModelCombobox
                     id="ai-coach-model"
-                    className="input mono"
-                    list="musix-discovered-models"
+                    ariaLabel="Model"
                     value={draft.ai.coachModel}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        ai: { ...prev.ai, coachModel: e.target.value },
-                      }))
+                    models={models}
+                    placeholder="Select or type model ID..."
+                    onChange={(val, immediate) =>
+                      updateDraft(
+                        (prev) => ({ ...prev, ai: { ...prev.ai, coachModel: val } }),
+                        Boolean(immediate)
+                      )
                     }
-                    placeholder="gemini-2.5-pro or claude-sonnet-4-5"
                   />
-                  <datalist id="musix-discovered-models">
-                    {models.map((m) => (
-                      <option key={m} value={m} />
-                    ))}
-                  </datalist>
-                  {probeStatus && <span className="field-hint">{probeStatus}</span>}
                 </div>
 
-                <div className="form-grid-2">
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="ai-vision-model">
-                      Vision OMR Markings Model
-                    </label>
-                    <input
-                      id="ai-vision-model"
-                      className="input mono"
-                      value={draft.ai.visionModel}
-                      onChange={(e) =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          ai: { ...prev.ai, visionModel: e.target.value },
-                        }))
-                      }
-                      placeholder="gemini-2.5-flash"
-                    />
-                  </div>
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="ai-audio-model">
-                      Multimodal Audio Model (Optional)
-                    </label>
-                    <input
-                      id="ai-audio-model"
-                      className="input mono"
-                      value={draft.ai.audioModel}
-                      onChange={(e) =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          ai: { ...prev.ai, audioModel: e.target.value },
-                        }))
-                      }
-                      placeholder="gemini-2.5-flash"
-                    />
-                  </div>
+                <div className="field-group">
+                  <label className="field-label" htmlFor="ai-vision-model">
+                    Vision Model
+                  </label>
+                  <ModelCombobox
+                    id="ai-vision-model"
+                    ariaLabel="Vision Model"
+                    value={draft.ai.visionModel}
+                    models={models}
+                    allowSameAsPrimary
+                    primaryModel={draft.ai.coachModel}
+                    placeholder="Same as Model"
+                    onChange={(val, immediate) =>
+                      updateDraft(
+                        (prev) => ({ ...prev, ai: { ...prev.ai, visionModel: val } }),
+                        Boolean(immediate)
+                      )
+                    }
+                  />
                 </div>
+
+                <label style={{ display: "flex", alignItems: "center", gap: 9, fontSize: 13 }}>
+                  <input
+                    type="checkbox"
+                    checked={draft.ai.autoCoachAfterAnalysis}
+                    onChange={(e) =>
+                      updateDraft(
+                        (prev) => ({
+                          ...prev,
+                          ai: { ...prev.ai, autoCoachAfterAnalysis: e.target.checked },
+                        }),
+                        true
+                      )
+                    }
+                  />
+                  <span>Auto-enhance coaching after take</span>
+                </label>
               </>
             )}
 
-            {tab === "coach" && (
+            {tab === "practice" && (
               <>
-                <div className="field-group">
-                  <label className="field-label" htmlFor="default-genre">
-                    Default Repertoire Genre Profile
-                  </label>
-                  <select
-                    id="default-genre"
-                    className="select"
-                    value={draft.coach.defaultGenreProfile}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        coach: {
-                          ...prev.coach,
-                          defaultGenreProfile: e.target.value as AppSettings["coach"]["defaultGenreProfile"],
-                        },
-                      }))
-                    }
-                  >
-                    {GENRE_PROFILES.map((g) => (
-                      <option key={g.id} value={g.id}>
-                        {g.label} — {g.emphasis}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
                 <div className="form-grid-2">
                   <div className="field-group">
                     <label className="field-label" htmlFor="grading-strictness">
@@ -352,18 +712,21 @@ export function SettingsModal({
                       className="select"
                       value={draft.coach.strictness}
                       onChange={(e) =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          coach: {
-                            ...prev.coach,
-                            strictness: e.target.value as AppSettings["coach"]["strictness"],
-                          },
-                        }))
+                        updateDraft(
+                          (prev) => ({
+                            ...prev,
+                            coach: {
+                              ...prev.coach,
+                              strictness: e.target.value as AppSettings["coach"]["strictness"],
+                            },
+                          }),
+                          true
+                        )
                       }
                     >
-                      <option value="encouraging">Encouraging (Daily Practice)</option>
-                      <option value="balanced">Balanced (Default)</option>
-                      <option value="conservatory">Conservatory (Audition Prep)</option>
+                      <option value="encouraging">Encouraging</option>
+                      <option value="balanced">Balanced</option>
+                      <option value="conservatory">Conservatory</option>
                     </select>
                   </div>
 
@@ -376,293 +739,151 @@ export function SettingsModal({
                       className="select"
                       value={draft.coach.tone}
                       onChange={(e) =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          coach: {
-                            ...prev.coach,
-                            tone: e.target.value as AppSettings["coach"]["tone"],
-                          },
-                        }))
+                        updateDraft(
+                          (prev) => ({
+                            ...prev,
+                            coach: {
+                              ...prev.coach,
+                              tone: e.target.value as AppSettings["coach"]["tone"],
+                            },
+                          }),
+                          true
+                        )
                       }
                     >
-                      <option value="supportive">Supportive & Clear</option>
-                      <option value="direct">Concise & Direct</option>
-                      <option value="technical">Deep Conservatory Technical</option>
+                      <option value="supportive">Supportive</option>
+                      <option value="direct">Concise &amp; Direct</option>
+                      <option value="technical">Technical</option>
                     </select>
                   </div>
                 </div>
 
                 <div className="field-group">
                   <label className="field-label" htmlFor="practice-notes">
-                    Personal Practice Context (Optional)
+                    Practice Notes
                   </label>
                   <textarea
                     id="practice-notes"
                     className="textarea"
-                    rows={3}
+                    rows={2}
                     value={draft.coach.globalPracticeNotes}
                     onChange={(e) =>
-                      setDraft((prev) => ({
+                      updateDraft((prev) => ({
                         ...prev,
                         coach: { ...prev.coach, globalPracticeNotes: e.target.value },
                       }))
                     }
-                    placeholder="e.g., Playing on an upright acoustic piano; working on lighter left-hand voicing."
+                    placeholder="Optional instrument or focus context..."
                   />
                 </div>
-              </>
-            )}
 
-            {tab === "audio" && (
-              <>
-                <div className="alert-banner info">
-                  <span>
-                    Disabling OS Auto-Gain Control preserves your true piano dynamic range (pp to ff).
-                  </span>
-                </div>
-
-                <label style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <input
-                    type="checkbox"
-                    checked={draft.audio.disableAgc}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        audio: { ...prev.audio, disableAgc: e.target.checked },
-                      }))
-                    }
-                  />
-                  <span>Disable Automatic Gain Control (AGC) during mic recording</span>
-                </label>
-
-                <label style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <input
-                    type="checkbox"
-                    checked={draft.audio.disableNoiseSuppression}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        audio: { ...prev.audio, disableNoiseSuppression: e.target.checked },
-                      }))
-                    }
-                  />
-                  <span>Disable speech noise suppression (prevents cutting sustained piano tails)</span>
-                </label>
-
-                <label style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <input
-                    type="checkbox"
-                    checked={draft.audio.disableEchoCancellation}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        audio: { ...prev.audio, disableEchoCancellation: e.target.checked },
-                      }))
-                    }
-                  />
-                  <span>Disable acoustic echo cancellation</span>
-                </label>
-              </>
-            )}
-
-            {tab === "sheet" && (
-              <>
-                <label style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <input
-                    type="checkbox"
-                    checked={draft.sheet.autoRunStaticQa}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        sheet: { ...prev.sheet, autoRunStaticQa: e.target.checked },
-                      }))
-                    }
-                  />
-                  <span>Run automatic music-theory QA on every uploaded score</span>
-                </label>
-                <label style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <input
-                    type="checkbox"
-                    checked={draft.sheet.showPracticeHeatmap}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        sheet: { ...prev.sheet, showPracticeHeatmap: e.target.checked },
-                      }))
-                    }
-                  />
-                  <span>Show bar-by-bar practice heatmap below vector score</span>
-                </label>
-                <label style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <input
-                    type="checkbox"
-                    checked={draft.sheet.showAiPedalOverlay}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        sheet: { ...prev.sheet, showAiPedalOverlay: e.target.checked },
-                      }))
-                    }
-                  />
-                  <span>Display AI suggested pedaling overlays when available</span>
-                </label>
-              </>
-            )}
-
-            {tab === "storage" && (
-              <>
                 <div className="field-group">
-                  <label className="field-label" htmlFor="storage-provider">
-                    Sheet & Audio Object Storage
-                  </label>
-                  <select
-                    id="storage-provider"
-                    className="select"
-                    value={draft.storage.provider}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        storage: {
-                          ...prev.storage,
-                          provider: e.target.value as "local" | "backblaze_b2",
-                        },
-                      }))
-                    }
-                  >
-                    <option value="local">Local Disk Storage (Zero-Config)</option>
-                    <option value="backblaze_b2">Backblaze B2 Cloud Bucket (10GB Free Tier)</option>
-                  </select>
-                  {storageInfo && (
-                    <span className="field-hint">
-                      Active backend: <strong>{storageInfo.provider}</strong> ({storageInfo.bucket})
-                    </span>
-                  )}
+                  <label className="field-label">Microphone</label>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <label style={{ display: "flex", alignItems: "center", gap: 9, fontSize: 13 }}>
+                      <input
+                        type="checkbox"
+                        checked={draft.audio.disableAgc}
+                        onChange={(e) =>
+                          updateDraft(
+                            (prev) => ({
+                              ...prev,
+                              audio: { ...prev.audio, disableAgc: e.target.checked },
+                            }),
+                            true
+                          )
+                        }
+                      />
+                      <span>Disable Auto-Gain Control</span>
+                    </label>
+                    <label style={{ display: "flex", alignItems: "center", gap: 9, fontSize: 13 }}>
+                      <input
+                        type="checkbox"
+                        checked={draft.audio.disableNoiseSuppression}
+                        onChange={(e) =>
+                          updateDraft(
+                            (prev) => ({
+                              ...prev,
+                              audio: { ...prev.audio, disableNoiseSuppression: e.target.checked },
+                            }),
+                            true
+                          )
+                        }
+                      />
+                      <span>Disable Noise Suppression</span>
+                    </label>
+                    <label style={{ display: "flex", alignItems: "center", gap: 9, fontSize: 13 }}>
+                      <input
+                        type="checkbox"
+                        checked={draft.audio.disableEchoCancellation}
+                        onChange={(e) =>
+                          updateDraft(
+                            (prev) => ({
+                              ...prev,
+                              audio: { ...prev.audio, disableEchoCancellation: e.target.checked },
+                            }),
+                            true
+                          )
+                        }
+                      />
+                      <span>Disable Echo Cancellation</span>
+                    </label>
+                  </div>
                 </div>
 
-                {draft.storage.provider === "backblaze_b2" && (
-                  <>
-                    <div className="form-grid-2-1">
-                      <div className="field-group">
-                        <label className="field-label">B2 S3 Endpoint URL</label>
-                        <input
-                          className="input mono"
-                          value={draft.storage.b2EndpointUrl}
-                          onChange={(e) =>
-                            setDraft((prev) => ({
-                              ...prev,
-                              storage: { ...prev.storage, b2EndpointUrl: e.target.value },
-                            }))
-                          }
-                        />
-                      </div>
-                      <div className="field-group">
-                        <label className="field-label">Region</label>
-                        <input
-                          className="input mono"
-                          value={draft.storage.b2Region}
-                          onChange={(e) =>
-                            setDraft((prev) => ({
-                              ...prev,
-                              storage: { ...prev.storage, b2Region: e.target.value },
-                            }))
-                          }
-                        />
-                      </div>
-                    </div>
-
-                    <div className="form-grid-2">
-                      <div className="field-group">
-                        <label className="field-label">Bucket Name</label>
-                        <input
-                          className="input mono"
-                          value={draft.storage.b2BucketName}
-                          onChange={(e) =>
-                            setDraft((prev) => ({
-                              ...prev,
-                              storage: { ...prev.storage, b2BucketName: e.target.value },
-                            }))
-                          }
-                          placeholder="musix-sheets-prod"
-                        />
-                      </div>
-                      <div className="field-group">
-                        <label className="field-label">Key ID</label>
-                        <input
-                          className="input mono"
-                          value={draft.storage.b2KeyId}
-                          onChange={(e) =>
-                            setDraft((prev) => ({
-                              ...prev,
-                              storage: { ...prev.storage, b2KeyId: e.target.value },
-                            }))
-                          }
-                        />
-                      </div>
-                    </div>
-
-                    <div className="field-group">
-                      <label className="field-label">Application Key</label>
-                      <div style={{ display: "flex", gap: 6 }}>
-                        <input
-                          className="input mono"
-                          type={showB2Key ? "text" : "password"}
-                          value={draft.storage.b2ApplicationKey}
-                          onChange={(e) =>
-                            setDraft((prev) => ({
-                              ...prev,
-                              storage: { ...prev.storage, b2ApplicationKey: e.target.value },
-                            }))
-                          }
-                        />
-                        <button
-                          type="button"
-                          className="btn btn-icon"
-                          onClick={() => setShowB2Key((v) => !v)}
-                          aria-label="Toggle B2 key visibility"
-                        >
-                          {showB2Key ? <EyeOff size={15} /> : <Eye size={15} />}
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="field-group">
-                      <label className="field-label">Cloudflare CDN Base URL (Optional Zero-Egress)</label>
-                      <input
-                        className="input mono"
-                        value={draft.storage.b2PublicCdnUrl}
-                        onChange={(e) =>
-                          setDraft((prev) => ({
-                            ...prev,
-                            storage: { ...prev.storage, b2PublicCdnUrl: e.target.value },
-                          }))
-                        }
-                        placeholder="https://cdn.your-musix-domain.com"
-                      />
-                    </div>
-                  </>
-                )}
+                <div className="field-group">
+                  <label className="field-label" htmlFor="metro-vol">
+                    Metronome Volume ({Math.round(draft.audio.metronomeVolume * 100)}%)
+                  </label>
+                  <input
+                    id="metro-vol"
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={draft.audio.metronomeVolume}
+                    onChange={(e) =>
+                      updateDraft(
+                        (prev) => ({
+                          ...prev,
+                          audio: { ...prev.audio, metronomeVolume: Number(e.target.value) },
+                        }),
+                        true
+                      )
+                    }
+                  />
+                </div>
               </>
             )}
-          </div>
-        </div>
 
-        <div className="modal-footer">
-          <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-            Recording quality is never penalized — all dynamic scores normalize internally.
-          </span>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button type="button" className="btn" onClick={onClose}>
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={handleSave}
-              disabled={saving}
-            >
-              {saving ? <Loader2 size={14} className="spin" /> : <Check size={14} />}
-              Save Settings
-            </button>
+            {tab === "shortcuts" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {SHORTCUT_ITEMS.map((item) => (
+                  <div
+                    key={item.label}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      padding: "7px 10px",
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--bg-canvas)",
+                      border: "1px solid var(--border-hairline)",
+                    }}
+                  >
+                    <span style={{ fontSize: 13 }}>{item.label}</span>
+                    <div style={{ display: "inline-flex", gap: 4, flexShrink: 0 }}>
+                      {item.keys.map((k) => (
+                        <kbd key={k} className="kbd-key mono">
+                          {k}
+                        </kbd>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>

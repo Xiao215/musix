@@ -108,12 +108,20 @@ export interface EditionSummary {
   createdAt: string;
 }
 
+export interface SheetTag {
+  id: string;
+  name: string;
+  hue: number;
+  sheetCount?: number;
+}
+
 export interface WorkWithEditions {
   id: string;
   title: string;
   composer: string;
   genreProfile: GenreProfile;
   difficulty: string;
+  tags?: SheetTag[];
   editions: EditionSummary[];
   createdAt: string;
 }
@@ -293,6 +301,19 @@ export interface PreviewMeasureTiming {
   bpm: number;
 }
 
+export interface PreviewPlanNote {
+  midi: number;
+  onsetSec: number;
+  offsetSec: number;
+  velocity: number;
+}
+
+export interface PreviewPlanPedal {
+  onsetSec: number;
+  offsetSec: number;
+  depth?: number;
+}
+
 export interface PreviewPlan {
   editionId: string;
   hands: PreviewHandsMode;
@@ -305,6 +326,8 @@ export interface PreviewPlan {
   usedOverlayDynamics: number;
   usedOverlayTempos: number;
   measureTimings: PreviewMeasureTiming[];
+  notes?: PreviewPlanNote[];
+  pedals?: PreviewPlanPedal[];
 }
 
 export type AssistantRefKind = "edition" | "measure_range" | "session" | "sheet_quality";
@@ -324,7 +347,8 @@ export type AssistantActionKind =
   | "preview_measure"
   | "auto_annotate"
   | "open_refine"
-  | "set_loop";
+  | "set_loop"
+  | "import_catalog";
 
 export interface AssistantAction {
   kind: AssistantActionKind;
@@ -332,6 +356,16 @@ export interface AssistantAction {
   editionId?: string;
   measure?: number;
   endMeasure?: number;
+  hands?: PreviewHandsMode;
+  catalogId?: string;
+}
+
+export interface AgentToolTraceEntry {
+  name: string;
+  label: string;
+  ok: boolean;
+  summary: string;
+  durationMs: number;
 }
 
 export interface AssistantChatTurn {
@@ -341,10 +375,13 @@ export interface AssistantChatTurn {
 
 export interface AssistantResponse {
   answer: string;
-  source: "music_theory_engine" | "byok_llm";
+  source: "music_theory_engine" | "byok_llm" | "byok_agent";
   model: string;
   citedMeasures: number[];
   actions: AssistantAction[];
+  toolTrace?: AgentToolTraceEntry[];
+  mutatedEditionIds?: string[];
+  fallbackNote?: string;
   groundedSystemPrompt: string;
   groundedUserPrompt: string;
   contextSummary: string;

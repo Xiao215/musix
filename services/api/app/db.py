@@ -24,10 +24,56 @@ class Base(DeclarativeBase):
     pass
 
 
+class UserRow(Base):
+    __tablename__ = "users"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    google_sub: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    email: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(255), default="")
+    avatar_url: Mapped[str] = mapped_column(String(512), default="")
+    b2_config_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+
+
+class TagRow(Base):
+    __tablename__ = "tags"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    name_lower: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    hue: Mapped[int] = mapped_column(Integer, default=212)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+
+
+class WorkTagRow(Base):
+    __tablename__ = "work_tags"
+
+    work_id: Mapped[str] = mapped_column(
+        ForeignKey("works.id", ondelete="CASCADE"), primary_key=True
+    )
+    tag_id: Mapped[str] = mapped_column(
+        ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True
+    )
+    source: Mapped[str] = mapped_column(String(32), default="user")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
+    )
+
+    tag: Mapped[TagRow] = relationship(lazy="selectin")
+
+
 class WorkRow(Base):
     __tablename__ = "works"
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     composer: Mapped[str] = mapped_column(String(255), default="Unknown Composer")
     genre_profile: Mapped[str] = mapped_column(String(32), default="classical")
@@ -38,6 +84,9 @@ class WorkRow(Base):
 
     editions: Mapped[list[EditionRow]] = relationship(
         back_populates="work", cascade="all, delete-orphan", lazy="selectin"
+    )
+    work_tags: Mapped[list[WorkTagRow]] = relationship(
+        cascade="all, delete-orphan", lazy="selectin"
     )
 
 
@@ -95,6 +144,9 @@ class PracticeSessionRow(Base):
     __tablename__ = "practice_sessions"
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     edition_id: Mapped[str] = mapped_column(
         ForeignKey("editions.id", ondelete="CASCADE"), nullable=False
     )
@@ -150,6 +202,17 @@ async def init_db_and_seed(database_url: str | None = None) -> None:
             if "source_storage_key" not in col_names:
                 await conn.execute(
                     text("ALTER TABLE editions ADD COLUMN source_storage_key VARCHAR(512)")
+                )
+            work_cols = {c[1] for c in (await conn.execute(text("PRAGMA table_info(works)"))).fetchall()}
+            if "owner_user_id" not in work_cols:
+                await conn.execute(text("ALTER TABLE works ADD COLUMN owner_user_id VARCHAR(64)"))
+            sess_cols = {
+                c[1]
+                for c in (await conn.execute(text("PRAGMA table_info(practice_sessions)"))).fetchall()
+            }
+            if "owner_user_id" not in sess_cols:
+                await conn.execute(
+                    text("ALTER TABLE practice_sessions ADD COLUMN owner_user_id VARCHAR(64)")
                 )
 
     factory = get_session_factory(database_url)
@@ -229,13 +292,52 @@ def serialize_edition(row: EditionRow) -> dict:
     }
 
 
-def serialize_work(row: WorkRow) -> dict:
+def serialize_user(row: UserRow) -> dict:
+    try:
+        b2_cfg = json.loads(row.b2_config_json or "{}")
+    except Exception:
+        b2_cfg = {}
+    b2_connected = bool(
+        b2_cfg.get("provider") == "backblaze_b2"
+        and b2_cfg.get("b2BucketName")
+        and b2_cfg.get("b2KeyId")
+        and b2_cfg.get("b2ApplicationKey")
+    )
     return {
         "id": row.id,
+        "email": row.email,
+        "name": row.name,
+        "avatarUrl": row.avatar_url,
+        "b2Connected": b2_connected,
+        "b2Bucket": str(b2_cfg.get("b2BucketName") or "") if b2_connected else "",
+        "createdAt": row.created_at.isoformat(),
+    }
+
+
+def serialize_tag(row: TagRow, sheet_count: int = 0) -> dict:
+    return {
+        "id": row.id,
+        "name": row.name,
+        "hue": row.hue,
+        "sheetCount": sheet_count,
+    }
+
+
+def serialize_work(row: WorkRow) -> dict:
+    tags_out = [
+        {"id": wt.tag.id, "name": wt.tag.name, "hue": wt.tag.hue}
+        for wt in (row.work_tags or [])
+        if wt.tag is not None
+    ]
+    tags_out.sort(key=lambda t: t["name"].lower())
+    return {
+        "id": row.id,
+        "ownerUserId": row.owner_user_id,
         "title": row.title,
         "composer": row.composer,
         "genreProfile": row.genre_profile,
         "difficulty": row.difficulty,
+        "tags": tags_out,
         "editions": [serialize_edition(e) for e in row.editions],
         "createdAt": row.created_at.isoformat(),
     }

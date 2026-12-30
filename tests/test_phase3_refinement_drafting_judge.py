@@ -153,7 +153,7 @@ def test_audio_to_score_drafting_ghibli_waltz_auto_meter_and_dual_hands():
     waltz_xml = build_ghibli_waltz_study_musicxml()
     wav_bytes, _, _ = _synth_wav_for_xml(waltz_xml)
 
-    # Test WITHOUT time_signature_hint to verify genuine meter detection + dual-hand separation
+    # Test WITHOUT time_signature_hint to verify genuine 3/4 meter detection + dual-hand separation
     draft = draft_score_from_audio(
         wav_bytes,
         "windmill_waltz.wav",
@@ -162,8 +162,8 @@ def test_audio_to_score_drafting_ghibli_waltz_auto_meter_and_dual_hands():
     )
     assert draft.measures_drafted >= 6
     assert draft.notes_drafted >= 20
-    assert draft.estimated_time_signature in ("3/4", "4/4")
-    assert 85 <= draft.estimated_bpm <= 145
+    assert draft.estimated_time_signature == "3/4"
+    assert 95 <= draft.estimated_bpm <= 135
     assert draft.quality_report["axes"]["audioFidelity"] is not None
     assert draft.quality_report["axes"]["audioFidelity"] >= 55.0
 
@@ -172,6 +172,249 @@ def test_audio_to_score_drafting_ghibli_waltz_auto_meter_and_dual_hands():
     assert parsed.qa_score >= 70.0
     hands = {n.hand for n in parsed.notes}
     assert hands == {"right", "left"}
+
+
+def test_audio_drafter_compound_durations_rubato_dp_and_pedal_brackets():
+    import math
+    import xml.etree.ElementTree as ET
+
+    from services.mir_worker.audio_drafter import (
+        _decompose_clean_durations,
+        _expand_cross_bar_ties,
+        _inject_musicxml_pedals,
+    )
+
+    # Compound duration decomposition never leaves broken gaps
+    assert _decompose_clean_durations(2.5) == [2.0, 0.5]
+    assert _decompose_clean_durations(3.5) == [3.0, 0.5]
+    assert _decompose_clean_durations(1.75) == [1.5, 0.25]
+
+    # Simultaneous tied chord keeps all voices intact across a barline
+    chord_evs = [
+        (1.0, 7.0, 62, 80.0),
+        (1.0, 6.5, 65, 78.0),
+        (1.0, 5.0, 69, 75.0),  # slightly shorter finger release inside same chord -> unified!
+    ]
+    expanded = _expand_cross_bar_ties(chord_evs, beats_per_bar=4, measure_count=2)
+    bar1 = [e for e in expanded if e[0] < 4.0]
+    bar2 = [e for e in expanded if e[0] >= 4.0]
+    assert {e[2] for e in bar1} == {62, 65, 69}
+    assert {e[2] for e in bar2} == {62, 65, 69}
+    assert all(e[4] == "start" for e in bar1)
+    assert all(e[4] == "stop" for e in bar2)
+
+    # Rubato 4/4 performance tracks downbeats cleanly without drifting off barlines
+    sc = parse_score_bytes(build_lyric_etude_musicxml(), "ref.musicxml")
+    sec_per_q = 60.0 / sc.tempo_bpm
+    rubato_notes = [
+        PerformedNote(
+            midi=n.midi,
+            onset_sec=n.offset_quarters * sec_per_q + 0.2 + 0.14 * math.sin(n.offset_quarters * 0.45),
+            offset_sec=(n.offset_quarters + n.duration_quarters) * sec_per_q
+            + 0.15
+            + 0.14 * math.sin(n.offset_quarters * 0.45),
+            velocity=76.0,
+        )
+        for n in sc.notes
+    ]
+    audio, sr = synthesize_piano_audio(rubato_notes, pedals=[], sample_rate=22050)
+    draft = draft_score_from_audio(audio_to_wav_bytes(audio, sr), "rubato_etude.wav", title="Rubato Etude")
+    assert draft.estimated_time_signature == "4/4"
+    assert 80 <= draft.estimated_bpm <= 108
+    assert draft.quality_report["overallScore"] >= 85.0
+
+    # Authentic MusicXML <pedal type="start|stop" line="yes" sign="yes"/> injection round-trips cleanly
+    pedaled_xml = _inject_musicxml_pedals(
+        draft.musicxml_bytes, [(0.0, 8.0), (8.0, 14.0), (14.0, 16.0)], beats_per_bar=4, measure_count=8
+    )
+    root = ET.fromstring(pedaled_xml)
+    ped_tags = root.findall(".//direction-type/pedal")
+    assert len(ped_tags) == 6
+    parsed_ped = parse_score_bytes(pedaled_xml, "pedaled.musicxml")
+    assert len(parsed_ped.pedal_marks) >= 3
+
+    # Asymmetric tempo elasticity: 16th-note ornament (0.5 + 0.25 + 0.25 + 0.5) inside steady 4/4
+    # must NOT cause DP beat compression into a spurious dotted-8th (0.75) + 16th (0.25) artifact.
+    from services.mir_worker.audio_drafter import _quantize_notes_adaptive
+
+    beat_s = 60.0 / 116.0
+    orn_notes: list[PerformedNote] = []
+    # 4 bars of steady 4/4 with an 8th + two 16ths ornament on beat 1.5 of bar 2 & bar 3
+    for bar in range(4):
+        b0 = bar * 4.0
+        pattern = [
+            (0.0, 0.5, 46, 85),
+            (0.0, 0.5, 62, 82),
+            (0.5, 0.25, 53, 72),
+            (0.5, 0.25, 69, 86),
+            (0.75, 0.25, 67, 78),
+            (1.0, 0.5, 69, 84),
+            (1.5, 0.5, 53, 70),
+            (1.5, 0.5, 67, 78),
+            (2.0, 0.5, 46, 82),
+            (2.0, 0.5, 69, 82),
+            (2.5, 0.5, 53, 72),
+            (2.5, 0.5, 74, 86),
+            (3.0, 0.5, 69, 80),
+            (3.5, 0.5, 53, 70),
+            (3.5, 0.5, 67, 76),
+        ]
+        for off_q, dur_q, mv, vel in pattern:
+            t_on = (b0 + off_q) * beat_s + 0.5
+            orn_notes.append(PerformedNote(midi=mv, onset_sec=t_on, offset_sec=t_on + dur_q * beat_s * 0.9, velocity=float(vel)))
+
+    q_orn, _, _, _ = _quantize_notes_adaptive(orn_notes, 0.5, [(0.5, 116.0)], beats_per_bar=4)
+    # Bar 2 beat 1.5 (q=4.5) and 1.75 (q=4.75) must stay exact, never warped to 4.75 + 5.0!
+    bar2_rh_onsets = sorted({round(o, 2) for o, _, mv, _ in q_orn if 4.0 <= o < 8.0 and mv >= 60})
+    assert bar2_rh_onsets[:5] == [4.0, 4.5, 4.75, 5.0, 5.5]
+
+    # Biomechanical hand splitting: bass octaves ([D2+D3], [C2+C3]) stay in LH, and compact LH triads
+    # ([D4+F4+A4]) stay intact in LH when RH is up in octave 5.
+    from services.mir_worker.audio_drafter import _split_hands_continuity
+
+    hand_test_evs = [
+        (0.0, 0.5, 58, 80.0),  # Bb3 LH
+        (0.0, 0.5, 74, 85.0),  # D5 RH
+        (0.5, 0.5, 62, 70.0),  # D4 LH triad under A5 RH melody
+        (0.5, 0.5, 65, 70.0),  # F4
+        (0.5, 0.5, 69, 70.0),  # A4
+        (0.5, 0.5, 81, 86.0),  # A5 RH
+        (1.0, 0.5, 62, 70.0),  # D4
+        (1.0, 0.5, 65, 70.0),  # F4
+        (1.0, 0.5, 69, 70.0),  # A4 -> repeated compact triad must stay together in LH!
+        (2.0, 1.0, 38, 85.0),  # D2
+        (2.0, 1.0, 50, 82.0),  # D3 -> bass octave must stay together in LH!
+        (3.0, 1.0, 36, 85.0),  # C2
+        (3.0, 1.0, 48, 82.0),  # C3 -> bass octave must stay together in LH!
+    ]
+    rh_split, lh_split = _split_hands_continuity(hand_test_evs)
+    assert sorted(mv for o, _, mv, _ in lh_split if o == 1.0) == [62, 65, 69]
+    assert [mv for o, _, mv, _ in rh_split if o == 1.0] == []
+    assert sorted(mv for o, _, mv, _ in lh_split if o == 2.0) == [38, 50]
+    assert sorted(mv for o, _, mv, _ in lh_split if o == 3.0) == [36, 48]
+    assert all(mv >= 60 for _, _, mv, _ in rh_split)
+
+    # Relative-minor leading-tone enharmonic spelling: C# in F major/D minor, F# in Bb major/G minor
+    assert _spell_pitch_for_key(61, key.Key("F")).name == "C#"
+    assert _spell_pitch_for_key(61, key.Key("d")).name == "C#"
+    assert _spell_pitch_for_key(66, key.Key("B-")).name == "F#"
+    # Other chromatic tones in flat keys still spell as flats
+    assert _spell_pitch_for_key(63, key.Key("F")).name == "E-"
+
+    # Theoretical 7-accidental key simplification (e.g. C# major -> Db major, avoiding E#/B#)
+    from services.mir_worker.audio_drafter import _estimate_key_signature
+    from services.mir_worker.sheet_metadata import (
+        NormalizedSheetMetadata,
+        heuristic_clean_sheet_metadata,
+    )
+
+    db_notes = [
+        PerformedNote(midi=mv, onset_sec=i * 0.4, offset_sec=i * 0.4 + 0.35, velocity=80.0)
+        for i, mv in enumerate([61, 65, 68, 73, 70, 68, 66, 65, 63, 61, 68, 73])
+    ]
+    est_k = _estimate_key_signature(db_notes)
+    assert abs(est_k.sharps) <= 6
+    assert est_k.tonic.name != "C#"
+
+    # Sheet metadata heuristic cleanup & standard credit formatting
+    m1 = heuristic_clean_sheet_metadata("钢琴｜Merry Christmas Mr. Lawrence 圣诞快乐，劳伦斯先生", "BiBiPiano")
+    assert m1.title == "Merry Christmas Mr. Lawrence"
+    assert m1.credit_line == "arr. BiBiPiano"
+    m2 = heuristic_clean_sheet_metadata("【钢琴独奏】Summer - 久石让 (Piano Cover 4K)", "Animenz")
+    assert m2.title == "Summer"
+    assert m2.credit_line == "久石让 · arr. Animenz"
+    m3 = NormalizedSheetMetadata(title="Merry Christmas, Mr. Lawrence", composer="Ryuichi Sakamoto", arranger="BiBiPiano")
+    assert m3.credit_line == "Ryuichi Sakamoto · arr. BiBiPiano"
+    m4 = heuristic_clean_sheet_metadata(
+        "世界上最著名的探戈：一步之遥 Por una Cabeza（闻香识女人、真实的谎言……插曲）", "BiBiPiano"
+    )
+    assert "插曲" not in m4.title
+    assert "世界上最著名的探戈" not in m4.title
+
+    # High-register two-hand splitting (e.g. treble-clef LH melody D4-F4-A4 under RH ostinato D5-F5 with no low bass)
+    high_intro_evs = [
+        (0.0, 1.0, 62, 74.0),  # D4 LH melody
+        (0.0, 0.5, 74, 80.0),  # D5 RH ostinato
+        (0.5, 0.5, 77, 78.0),  # F5 RH
+        (1.0, 0.5, 74, 78.0),  # D5 RH
+        (1.5, 0.5, 77, 78.0),  # F5 RH
+        (2.0, 1.0, 65, 74.0),  # F4 LH melody
+        (2.0, 0.5, 74, 80.0),  # D5 RH
+        (2.5, 0.5, 77, 78.0),  # F5 RH
+        (3.0, 1.0, 69, 74.0),  # A4 LH melody
+        (3.0, 0.5, 74, 80.0),  # D5 RH
+        (3.5, 0.5, 77, 78.0),  # F5 RH
+    ]
+    hi_rh, hi_lh = _split_hands_continuity(high_intro_evs)
+    assert sorted({mv for _, _, mv, _ in hi_lh}) == [62, 65, 69]
+    assert sorted({mv for _, _, mv, _ in hi_rh}) == [74, 77]
+
+    # Parallel major/minor opening key disambiguation (opening G major -> thick G minor B-section)
+    mod_notes: list[PerformedNote] = []
+    t_cur = 0.0
+    # 0..25s: crisp G major opening (balanced diatonic I - IV - V - I)
+    for _ in range(6):
+        for mv in [55, 59, 62, 60, 64, 67, 62, 66, 69, 71, 67, 74]:
+            mod_notes.append(PerformedNote(midi=mv, onset_sec=t_cur, offset_sec=t_cur + 0.35, velocity=78.0))
+            t_cur += 0.35
+    # 25..75s: denser G minor B-section (i - iv - V - i)
+    for _ in range(10):
+        for mv in [55, 58, 62, 60, 63, 67, 62, 66, 69, 70, 67, 75]:
+            mod_notes.append(PerformedNote(midi=mv, onset_sec=t_cur, offset_sec=t_cur + 0.45, velocity=86.0))
+            t_cur += 0.35
+    assert _estimate_key_signature(mod_notes).name == "G major"
+
+    # Pedal injection strict non-overlap & whole-note barline extension (no nested starts or 1-beat stubs)
+    single_note_bars_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="LH"><part-name>LH</part-name></score-part></part-list>
+  <part id="LH">
+    <measure number="1">
+      <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <note><pitch><step>G</step><octave>5</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>G</step><octave>5</octave></pitch><duration>8</duration><type>half</type></note>
+      <note><pitch><step>G</step><octave>5</octave></pitch><duration>8</duration><type>half</type></note>
+    </measure>
+    <measure number="3">
+      <note><pitch><step>G</step><octave>5</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>"""
+    clean_ped_xml = _inject_musicxml_pedals(
+        single_note_bars_xml, [(0.0, 6.0), (6.0, 12.0)], beats_per_bar=4, measure_count=3
+    )
+    ped_types = [
+        el.attrib.get("type") for el in ET.fromstring(clean_ped_xml).findall(".//direction-type/pedal")
+    ]
+    assert ped_types == ["start", "stop", "start", "stop"]
+
+    # Dynamic LH clef switching: high-register LH intro opens in Treble Clef (G) and switches to Bass (F)
+    import services.mir_worker.audio_drafter as ad_mod
+
+    clef_notes: list[PerformedNote] = []
+    for bar in range(4):
+        for beat in range(4):
+            t_on = (bar * 4 + beat) * 0.5 + 0.2
+            if bar < 2:
+                clef_notes.append(PerformedNote(midi=65, onset_sec=t_on, offset_sec=t_on + 0.42, velocity=74.0))
+                clef_notes.append(PerformedNote(midi=77, onset_sec=t_on, offset_sec=t_on + 0.42, velocity=82.0))
+            else:
+                clef_notes.append(PerformedNote(midi=45, onset_sec=t_on, offset_sec=t_on + 0.42, velocity=84.0))
+                clef_notes.append(PerformedNote(midi=69, onset_sec=t_on, offset_sec=t_on + 0.42, velocity=82.0))
+    orig_neural = ad_mod.transcribe_audio_neural
+    ad_mod.transcribe_audio_neural = lambda _b, _f: (clef_notes, [], 8.5, "MockNeural")
+    try:
+        clef_draft = draft_score_from_audio(b"mock", "clef_switch.wav", title="Clef Test")
+    finally:
+        ad_mod.transcribe_audio_neural = orig_neural
+    lh_clefs = [
+        el.findtext("sign")
+        for el in ET.fromstring(clef_draft.musicxml_bytes).findall("part")[-1].findall(".//clef")
+    ]
+    assert lh_clefs[0] == "G"
+    assert "F" in lh_clefs[1:]
 
 
 def test_ghibli_reverie_and_open_catalog_search():

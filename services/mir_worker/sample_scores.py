@@ -17,7 +17,17 @@ from music21 import (
 
 
 def _stream_to_musicxml_bytes(s: stream.Score) -> bytes:
+    from music21 import layout
     from music21.musicxml import m21ToXml
+
+    # Ensure proper Piano Grand Staff curly brace & standard below-staff Ped./* placement
+    parts = list(s.parts)
+    if len(parts) == 2 and not list(s.recurse().getElementsByClass(layout.StaffGroup)):
+        s.insert(0, layout.StaffGroup(parts, name="Piano", abbreviation="Pno.", symbol="brace", barTogether=True))
+    for te in s.recurse().getElementsByClass(expressions.TextExpression):
+        txt = (te.content or "").strip().lower()
+        if "ped" in txt or txt == "*":
+            te.placement = "below"
 
     exporter = m21ToXml.GeneralObjectExporter(s)
     return exporter.parse()

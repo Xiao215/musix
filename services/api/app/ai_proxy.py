@@ -15,6 +15,19 @@ from .settings_store import is_masked, load_settings_raw
 
 STANDARD_LOCAL_LLM_PORTS = {11434, 1234, 8317, 8000, 8080, 8787, 8880, 11435}
 
+BLOCKED_METADATA_HOSTS = {
+    "metadata",
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+    "169.254.169.254",
+    "fd00:ec2::254",
+}
+
+CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+AWS_IPV6_IMDS = ipaddress.ip_address("fd00:ec2::254")
+NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
+
 # Strictly anchored AI endpoint paths (no trailing traversal or arbitrary paths)
 ALLOWED_GET_PATH = re.compile(r"^(?:/[\w.-]+){0,3}/(?:models|tags)/?$", re.IGNORECASE)
 ALLOWED_POST_PATH = re.compile(
@@ -42,24 +55,43 @@ def _normalize_origin(scheme: str, hostname: str, port: int | None) -> str:
     return f"{scheme.lower()}://{hostname.lower()}:{effective_port}"
 
 
+def _classify_ip(ip_str: str) -> str:
+    """Classify an IPv4/IPv6 address into: public, loopback, private, cgnat, metadata, link_local, reserved."""
+    ip = ipaddress.ip_address(ip_str.split("%")[0])
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip == AWS_IPV6_IMDS:
+            return "metadata"
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in NAT64_NET:
+            # Extract embedded IPv4 from NAT64 well-known prefix 64:ff9b::/96
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        elif ip.sixtofour is not None:
+            ip = ip.sixtofour
+        elif ip.teredo is not None:
+            return "reserved"
+
+    if ip.is_loopback:
+        return "loopback"
+    if ip.is_link_local:
+        return "link_local"
+    if ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+        return "reserved"
+    if isinstance(ip, ipaddress.IPv4Address) and ip in CGNAT_NET:
+        return "cgnat"
+    if ip.is_private:
+        return "private"
+    return "public"
+
+
 def _is_forbidden_ip(ip_str: str) -> tuple[bool, bool]:
     """Returns (is_forbidden_non_loopback, is_loopback), unwrapping IPv4-mapped IPv6."""
-    ip = ipaddress.ip_address(ip_str)
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if ip.is_loopback:
+    cat = _classify_ip(ip_str)
+    if cat == "loopback":
         return False, True
-    if (
-        ip.is_private
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    ):
-        return True, False
-    if isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10"):
-        return True, False
-    return False, False
+    if cat == "public":
+        return False, False
+    return True, False
 
 
 def _validate_url_syntax(target_url: str, method: str) -> tuple[str, str, str, int, str, str]:
@@ -71,6 +103,13 @@ def _validate_url_syntax(target_url: str, method: str) -> tuple[str, str, str, i
         raise HTTPException(status_code=403, detail="Invalid or unsupported AI proxy URL scheme")
     if parsed.username or parsed.password:
         raise HTTPException(status_code=403, detail="Embedded URL credentials are not permitted")
+
+    hostname = parsed.hostname.lower().rstrip(".")
+    if hostname in BLOCKED_METADATA_HOSTS:
+        raise HTTPException(
+            status_code=403,
+            detail="Blocked private, link-local, or cloud-metadata IP target",
+        )
 
     pathname = parsed.path or "/"
     segments = [seg for seg in pathname.split("/") if seg]
@@ -88,7 +127,6 @@ def _validate_url_syntax(target_url: str, method: str) -> tuple[str, str, str, i
                 status_code=403, detail=f"Unsupported AI proxy POST endpoint path ({pathname})"
             )
 
-    hostname = parsed.hostname.lower()
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     origin = _normalize_origin(parsed.scheme, hostname, port)
     return raw, parsed.scheme, hostname, port, pathname, origin
@@ -96,28 +134,51 @@ def _validate_url_syntax(target_url: str, method: str) -> tuple[str, str, str, i
 
 def _check_resolved_ips(
     resolved_ips: list[str],
+    scheme: str,
+    hostname: str,
     port: int,
     origin: str,
     server_port: int | None,
     allowed_local_origins: set[str] | None,
 ) -> bool:
+    allowed_origins = {o.lower() for o in (allowed_local_origins or set()) if o}
+    is_configured_origin = origin.lower() in allowed_origins
+    # HTTPS Tailscale MagicDNS (*.ts.net) endpoints resolve inside the user's Tailnet (100.64.0.0/10)
+    is_https_tailnet_host = scheme.lower() == "https" and hostname.endswith(".ts.net")
+
     is_loopback = False
     for ip_str in resolved_ips:
-        forbidden, loopback = _is_forbidden_ip(ip_str)
-        if forbidden:
+        cat = _classify_ip(ip_str)
+        if cat == "loopback":
+            is_loopback = True
+            continue
+        if cat == "public":
+            continue
+        if cat in ("link_local", "metadata", "reserved"):
             raise HTTPException(
                 status_code=403,
                 detail="Blocked private, link-local, or cloud-metadata IP target",
             )
-        if loopback:
-            is_loopback = True
+        if cat == "cgnat":
+            if is_configured_origin or is_https_tailnet_host:
+                continue
+            raise HTTPException(
+                status_code=403,
+                detail="Blocked private, link-local, or cloud-metadata IP target",
+            )
+        if cat == "private":
+            if is_configured_origin:
+                continue
+            raise HTTPException(
+                status_code=403,
+                detail="Blocked private, link-local, or cloud-metadata IP target",
+            )
 
     if is_loopback:
         effective_self_port = server_port if server_port is not None else config.musix_port
         if port == effective_self_port:
             raise HTTPException(status_code=403, detail="Blocked loopback self-call to Musix API port")
-        allowed_origins = allowed_local_origins or set()
-        if origin.lower() not in allowed_origins and port not in STANDARD_LOCAL_LLM_PORTS:
+        if not is_configured_origin and port not in STANDARD_LOCAL_LLM_PORTS:
             raise HTTPException(
                 status_code=403,
                 detail="Blocked local proxy target (configure baseUrl in Settings or use a standard local LLM port)",
@@ -132,7 +193,7 @@ def validate_ai_outbound_url(
     allowed_local_origins: set[str] | None = None,
 ) -> SafeUrlCheck:
     """Synchronous validator (used in unit tests & non-async helpers)."""
-    raw, _scheme, hostname, port, pathname, origin = _validate_url_syntax(target_url, method)
+    raw, scheme, hostname, port, pathname, origin = _validate_url_syntax(target_url, method)
     try:
         ipaddress.ip_address(hostname)
         resolved_ips = [hostname]
@@ -144,7 +205,7 @@ def validate_ai_outbound_url(
             raise HTTPException(status_code=502, detail=f"DNS resolution failed: {exc}") from exc
 
     is_loopback = _check_resolved_ips(
-        resolved_ips, port, origin, server_port, allowed_local_origins
+        resolved_ips, scheme, hostname, port, origin, server_port, allowed_local_origins
     )
     return SafeUrlCheck(
         url=raw,
@@ -163,7 +224,7 @@ async def validate_ai_outbound_url_async(
     allowed_local_origins: set[str] | None = None,
 ) -> SafeUrlCheck:
     """Async DNS-resolving SSRF guard (never blocks FastAPI event loop)."""
-    raw, _scheme, hostname, port, pathname, origin = _validate_url_syntax(target_url, method)
+    raw, scheme, hostname, port, pathname, origin = _validate_url_syntax(target_url, method)
     try:
         ipaddress.ip_address(hostname)
         resolved_ips = [hostname]
@@ -176,7 +237,7 @@ async def validate_ai_outbound_url_async(
             raise HTTPException(status_code=502, detail=f"DNS resolution failed: {exc}") from exc
 
     is_loopback = _check_resolved_ips(
-        resolved_ips, port, origin, server_port, allowed_local_origins
+        resolved_ips, scheme, hostname, port, origin, server_port, allowed_local_origins
     )
     return SafeUrlCheck(
         url=raw,
@@ -243,6 +304,10 @@ async def forward_ai_proxy_request(body: dict) -> tuple[int, dict]:
                 resp = await client.get(check.url, headers=headers)
             else:
                 resp = await client.post(check.url, headers=headers, json=body.get("payload") or {})
+    except httpx.TimeoutException as exc:
+        if is_passive_probe:
+            return 200, {"data": [], "reachable": False, "error": "Upstream request timed out"}
+        raise HTTPException(status_code=504, detail="Upstream AI provider timed out") from exc
     except httpx.HTTPError as exc:
         if is_passive_probe:
             return 200, {"data": [], "reachable": False, "error": str(exc)}

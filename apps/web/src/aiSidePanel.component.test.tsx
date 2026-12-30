@@ -257,4 +257,118 @@ describe("AiSidePanel DOM interactions", () => {
     );
     expect(chips).toEqual(["@Starlight Harbor · Bare Arrangement"]);
   });
+
+  it("renders expandable Music Agent tool trace, fires onEditionsMutated, and executes import_catalog actions", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        answer:
+          "I scanned technical hotspots in [m.1–4] and added fingering hints at [m.3].",
+        source: "byok_agent",
+        model: "sonnet",
+        citedMeasures: [3],
+        toolTrace: [
+          {
+            name: "find_technical_hotspots",
+            label: "Scanned technical hotspots",
+            ok: true,
+            summary: "Found 2 hotspot bar(s)",
+            durationMs: 12,
+          },
+          {
+            name: "propose_sheet_overlay",
+            label: "Saved overlay 'AI Fingering Plan'",
+            ok: true,
+            summary: "3 fingering item(s) added to score",
+            durationMs: 19,
+          },
+        ],
+        mutatedEditionIds: ["ed-waltz"],
+        actions: [
+          {
+            kind: "import_catalog",
+            label: "Import Summer Cloud Reverie",
+            catalogId: "ghibli-summer-reverie",
+          },
+        ],
+        groundedSystemPrompt: "sys",
+        groundedUserPrompt: "usr",
+        contextSummary: "Windmill Waltz · 2 tool call(s)",
+      }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const onMutated = vi.fn();
+    const onExec = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <AiSidePanel
+          open={true}
+          onClose={vi.fn()}
+          works={SAMPLE_WORKS}
+          activeWork={SAMPLE_WORKS[0]}
+          activeEdition={SAMPLE_WORKS[0].editions[0]}
+          selectedMeasure={3}
+          activeSession={SAMPLE_SESSION}
+          settings={{
+            ...DEFAULT_APP_SETTINGS,
+            ai: {
+              ...DEFAULT_APP_SETTINGS.ai,
+              providerPreset: "local_bridge",
+              baseUrl: "https://bridge.tail-example.ts.net:8443/v1",
+              coachModel: "sonnet",
+            },
+          }}
+          byokConfigured={true}
+          onOpenAiSettings={vi.fn()}
+          onJumpToMeasure={vi.fn()}
+          onExecuteAction={onExec}
+          onEditionsMutated={onMutated}
+        />
+      );
+    });
+
+    const hotspotStarter = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Find technical hotspots")
+    );
+    expect(hotspotStarter).toBeTruthy();
+
+    await act(async () => {
+      hotspotStarter!.click();
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/ai/agent",
+      expect.objectContaining({ method: "POST" })
+    );
+    expect(onMutated).toHaveBeenCalledWith(["ed-waltz"]);
+
+    // Expand tool trace toggle and verify tool details render
+    const traceToggle = container.querySelector(".ai-tool-trace-toggle") as HTMLButtonElement | null;
+    expect(traceToggle?.textContent).toContain("Music Agent ran 2 tools");
+    await act(async () => {
+      traceToggle!.click();
+    });
+    expect(container.textContent).toContain("Scanned technical hotspots");
+    expect(container.textContent).toContain("Saved overlay 'AI Fingering Plan'");
+
+    // Verify both [m.1–4] range pill and [m.3] single pill render cleanly
+    const rangeChips = Array.from(container.querySelectorAll(".ai-measure-chip")).map(
+      (el) => el.textContent
+    );
+    expect(rangeChips).toEqual(["m.1–4", "m.3"]);
+
+    // Click import_catalog action
+    const importBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Import Summer Cloud Reverie")
+    );
+    expect(importBtn).toBeTruthy();
+    await act(async () => {
+      importBtn!.click();
+    });
+    expect(onExec).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "import_catalog", catalogId: "ghibli-summer-reverie" })
+    );
+  });
 });

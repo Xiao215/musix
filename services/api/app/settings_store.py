@@ -40,7 +40,7 @@ DEFAULT_SETTINGS: dict = {
         "showAiPedalOverlay": True,
         "showDynamicsOverlay": True,
         "showPracticeHeatmap": True,
-        "defaultZoom": 1.0,
+        "defaultZoom": 0.78,
     },
     "storage": {
         "provider": "local",
@@ -98,6 +98,21 @@ def _write_json_atomic(path: Path, data: dict) -> None:
 def load_settings_raw(settings_path: Path | None = None) -> dict:
     path = settings_path or config.resolved_settings_file
     merged = copy.deepcopy(DEFAULT_SETTINGS)
+
+    # Apply environment defaults before persisted settings.json so env-based setup works out of the box
+    if config.musix_ai_base_url.strip():
+        merged["ai"]["baseUrl"] = config.musix_ai_base_url.strip().rstrip("/")
+        if not config.musix_ai_provider_preset.strip():
+            merged["ai"]["providerPreset"] = "local_bridge"
+    if config.musix_ai_provider_preset.strip():
+        merged["ai"]["providerPreset"] = config.musix_ai_provider_preset.strip()
+    if config.musix_ai_api_key.strip():
+        merged["ai"]["apiKey"] = config.musix_ai_api_key.strip()
+    if config.musix_ai_model.strip():
+        merged["ai"]["coachModel"] = config.musix_ai_model.strip()
+    if config.musix_ai_vision_model.strip():
+        merged["ai"]["visionModel"] = config.musix_ai_vision_model.strip()
+
     if path.exists():
         try:
             loaded = json.loads(path.read_text(encoding="utf-8"))

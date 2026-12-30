@@ -6,17 +6,19 @@ interface ShortcutsModalProps {
 }
 
 const SHORTCUT_ITEMS: Array<{ keys: string[]; label: string; scope: string }> = [
-  { keys: ["Space"], label: "Play / Pause take or clean reference audio", scope: "Practice" },
-  { keys: ["J"], label: "Seek backward 2 seconds", scope: "Practice" },
-  { keys: ["L"], label: "Seek forward 2 seconds", scope: "Practice" },
+  { keys: ["Space"], label: "Play / Pause Concert Grand or Take audio", scope: "Sheet & Practice" },
+  { keys: ["F"], label: "Toggle Full-Screen Sheet Reading", scope: "Sheet & Practice" },
+  { keys: ["J"], label: "Seek backward 2 seconds", scope: "Sheet & Practice" },
+  { keys: ["L"], label: "Seek forward 2 seconds", scope: "Sheet & Practice" },
   { keys: ["A"], label: "Switch audio transport to A · My Take", scope: "Practice" },
-  { keys: ["B"], label: "Switch audio transport to B · Clean Reference", scope: "Practice" },
-  { keys: ["1"], label: "Open Practice Studio", scope: "Global" },
-  { keys: ["2"], label: "Open Sheet Music Studio", scope: "Global" },
-  { keys: ["3"], label: "Open Practice Progress", scope: "Global" },
+  { keys: ["B"], label: "Switch audio transport to B · Concert Grand", scope: "Practice" },
+  { keys: ["1"], label: "Open Sheets Vault", scope: "Global" },
+  { keys: ["2"], label: "Open Import Music", scope: "Global" },
+  { keys: ["3"], label: "Open Score View", scope: "Global" },
+  { keys: ["4"], label: "Open Practice & Rate Audio", scope: "Global" },
   { keys: ["Ctrl", "I"], label: "Toggle AI Sheet Assistant Side Panel (or Cmd+I)", scope: "Global" },
   { keys: ["?"], label: "Toggle Keyboard Shortcuts", scope: "Global" },
-  { keys: ["Esc"], label: "Close active dialog or AI panel", scope: "Global" },
+  { keys: ["Esc"], label: "Close full-screen, dialog, or AI panel", scope: "Global" },
 ];
 
 export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {

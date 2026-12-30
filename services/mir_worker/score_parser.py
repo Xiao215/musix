@@ -57,37 +57,105 @@ def _extract_musicxml_bytes(raw_bytes: bytes, filename: str) -> bytes:
     return raw_bytes
 
 
-def _extract_raw_xml_pedal_measures(xml_bytes: bytes) -> list[tuple[int, int]]:
-    """Parse standard MusicXML <pedal type='start|stop|change'/> elements directly from XML."""
+def _extract_raw_xml_pedal_events(xml_bytes: bytes) -> list[tuple[int, float, int, float]]:
+    """Parse MusicXML <pedal type='start|stop|change'/> with exact beat offsets inside each measure."""
     import xml.etree.ElementTree as ET
 
-    ranges: list[tuple[int, int]] = []
+    events: list[tuple[int, float, int, float]] = []
     try:
         root = ET.fromstring(xml_bytes)
     except Exception:
-        return ranges
+        return events
 
     for part in root.findall(".//part"):
-        active_start: int | None = None
+        divisions = 1.0
+        active: tuple[int, float] | None = None
+        last_m_num = 1
+        last_rel_q = 0.0
         for m_el in part.findall("measure"):
             try:
                 m_num = max(1, int(m_el.attrib.get("number", "1")))
             except ValueError:
                 m_num = 1
-            for ped in m_el.findall(".//direction-type/pedal"):
-                p_type = (ped.attrib.get("type") or "").lower()
-                if p_type == "start":
-                    active_start = m_num
-                elif p_type == "change":
-                    if active_start is not None:
-                        ranges.append((active_start, m_num))
-                    active_start = m_num
-                elif p_type == "stop" and active_start is not None:
-                    ranges.append((active_start, max(active_start, m_num)))
-                    active_start = None
-        if active_start is not None:
-            ranges.append((active_start, active_start))
-    return ranges
+            last_m_num = m_num
+            cursor_div = 0.0
+            max_div = 0.0
+            for child in list(m_el):
+                tag = child.tag.split("}")[-1]
+                if tag == "attributes":
+                    div_el = child.find("divisions")
+                    if div_el is not None and div_el.text:
+                        try:
+                            d_val = float(div_el.text)
+                            if d_val > 0:
+                                divisions = d_val
+                        except ValueError:
+                            pass
+                elif tag == "direction":
+                    ped = child.find(".//direction-type/pedal")
+                    if ped is not None:
+                        p_type = (ped.attrib.get("type") or "").lower()
+                        rel_q = max(0.0, cursor_div / divisions)
+                        if p_type == "start":
+                            if active is not None:
+                                sm, sq = active
+                                if (m_num, rel_q) > (sm, sq):
+                                    events.append((sm, sq, m_num, rel_q))
+                            active = (m_num, rel_q)
+                        elif p_type == "change":
+                            if active is not None:
+                                sm, sq = active
+                                if (m_num, rel_q) > (sm, sq):
+                                    events.append((sm, sq, m_num, rel_q))
+                            active = (m_num, rel_q)
+                        elif p_type == "stop" and active is not None:
+                            sm, sq = active
+                            events.append((sm, sq, max(sm, m_num), rel_q))
+                            active = None
+                elif tag == "note":
+                    if child.find("chord") is None:
+                        dur_el = child.find("duration")
+                        if dur_el is not None and dur_el.text:
+                            try:
+                                cursor_div += float(dur_el.text)
+                                max_div = max(max_div, cursor_div)
+                            except ValueError:
+                                pass
+                elif tag == "backup":
+                    dur_el = child.find("duration")
+                    if dur_el is not None and dur_el.text:
+                        try:
+                            cursor_div = max(0.0, cursor_div - float(dur_el.text))
+                        except ValueError:
+                            pass
+                elif tag == "forward":
+                    dur_el = child.find("duration")
+                    if dur_el is not None and dur_el.text:
+                        try:
+                            cursor_div += float(dur_el.text)
+                            max_div = max(max_div, cursor_div)
+                        except ValueError:
+                            pass
+            last_rel_q = max(0.5, max_div / divisions)
+        if active is not None:
+            sm, sq = active
+            events.append((sm, sq, last_m_num, last_rel_q))
+    return events
+
+
+def _extract_raw_xml_tempo(xml_bytes: bytes) -> float | None:
+    """Extract initial <sound tempo="..."/> fallback when explicit MetronomeMark is absent."""
+    import re as _re
+
+    m = _re.search(rb'<sound[^>]*\btempo="([0-9]+(?:\.[0-9]+)?)"', xml_bytes)
+    if m:
+        try:
+            val = float(m.group(1))
+            if 24.0 <= val <= 320.0:
+                return val
+        except ValueError:
+            pass
+    return None
 
 
 def _compute_pitch_contour_hash(notes: list[ScoreNote]) -> str:
@@ -110,24 +178,51 @@ def _compute_pitch_contour_hash(notes: list[ScoreNote]) -> str:
     return hashlib.sha256("".join(intervals).encode("utf-8")).hexdigest()[:16]
 
 
+def _safe_offset_in_hierarchy(el: object, root: stream.Stream) -> float | None:
+    """Safely resolve an element's quarterLength offset even across multi-voice / spanner scores."""
+    try:
+        return float(el.getOffsetInHierarchy(root))  # type: ignore[attr-defined]
+    except Exception:
+        pass
+    try:
+        active_site = getattr(el, "activeSite", None)
+        if active_site is not None:
+            site_off = float(active_site.getOffsetInHierarchy(root))
+            return site_off + float(getattr(el, "offset", 0.0) or 0.0)
+    except Exception:
+        pass
+    try:
+        return float(getattr(el, "offset", 0.0) or 0.0)
+    except Exception:
+        return None
+
+
 def parse_score_bytes(raw_bytes: bytes, filename: str = "score.musicxml") -> ParsedScore:
     lower = filename.lower()
-    raw_pedal_ranges: list[tuple[int, int]] = []
+    raw_pedal_events: list[tuple[int, float, int, float]] = []
+    raw_tempo_bpm: float | None = None
     if lower.endswith((".mid", ".midi")):
         s = converter.parseData(raw_bytes, format="midi")
+    elif lower.endswith(".krn"):
+        s = converter.parseData(raw_bytes.decode("utf-8", errors="replace"), format="humdrum")
     else:
         xml_bytes = _extract_musicxml_bytes(raw_bytes, filename)
-        raw_pedal_ranges = _extract_raw_xml_pedal_measures(xml_bytes)
+        raw_pedal_events = _extract_raw_xml_pedal_events(xml_bytes)
+        raw_tempo_bpm = _extract_raw_xml_tempo(xml_bytes)
         s = converter.parseData(xml_bytes.decode("utf-8", errors="replace"), format="musicxml")
     return parse_music21_score(
-        s, fallback_title=Path(filename).stem, raw_pedal_ranges=raw_pedal_ranges
+        s,
+        fallback_title=Path(filename).stem,
+        raw_pedal_events=raw_pedal_events,
+        raw_tempo_bpm=raw_tempo_bpm,
     )
 
 
 def parse_music21_score(
     s: stream.Stream,
     fallback_title: str = "Untitled Piece",
-    raw_pedal_ranges: list[tuple[int, int]] | None = None,
+    raw_pedal_events: list[tuple[int, float, int, float]] | None = None,
+    raw_tempo_bpm: float | None = None,
 ) -> ParsedScore:
     meta_title = None
     if s.metadata:
@@ -140,8 +235,8 @@ def parse_music21_score(
 
     parts = list(s.parts) if hasattr(s, "parts") and len(s.parts) > 0 else [s]
 
-    # Tempo extraction
-    tempo_bpm = 96.0
+    # Tempo extraction (prefer explicit MetronomeMark, fall back to MusicXML <sound tempo>)
+    tempo_bpm = raw_tempo_bpm if raw_tempo_bpm is not None else 96.0
     for mm in s.recurse().getElementsByClass(tempo.MetronomeMark):
         if mm.number:
             tempo_bpm = float(mm.number)
@@ -183,12 +278,18 @@ def parse_music21_score(
     # Extract dynamics and crescendo/diminuendo hairpins
     score_dynamics: list[ScoreDynamic] = []
     for d in s.recurse().getElementsByClass(dynamics.Dynamic):
+        off = _safe_offset_in_hierarchy(d, s)
+        if off is None:
+            continue
         m_num = int(d.measureNumber or 1)
-        off = float(d.getOffsetInHierarchy(s))
+        try:
+            d_beat = float(d.beat or 1.0)
+        except Exception:
+            d_beat = 1.0
         score_dynamics.append(
             ScoreDynamic(
                 measure=m_num,
-                beat=float(d.beat or 1.0),
+                beat=d_beat,
                 offset_quarters=off,
                 marking=str(d.value).strip().lower(),
             )
@@ -199,15 +300,22 @@ def parse_music21_score(
         last_el = wedge.getLast()
         if first_el is None or last_el is None:
             continue
-        start_off = float(first_el.getOffsetInHierarchy(s))
-        end_off = float(last_el.getOffsetInHierarchy(s)) + float(last_el.quarterLength or 0.0)
+        start_off = _safe_offset_in_hierarchy(first_el, s)
+        last_off = _safe_offset_in_hierarchy(last_el, s)
+        if start_off is None or last_off is None:
+            continue
+        end_off = last_off + float(last_el.quarterLength or 0.0)
         start_m = int(first_el.measureNumber or 1)
         end_m = int(last_el.measureNumber or start_m)
         label = "cresc." if isinstance(wedge, dynamics.Crescendo) else "dim."
+        try:
+            w_beat = float(first_el.beat or 1.0)
+        except Exception:
+            w_beat = 1.0
         score_dynamics.append(
             ScoreDynamic(
                 measure=start_m,
-                beat=float(first_el.beat or 1.0),
+                beat=w_beat,
                 offset_quarters=start_off,
                 marking=label,
                 end_measure=end_m,
@@ -217,24 +325,17 @@ def parse_music21_score(
 
     score_dynamics.sort(key=lambda x: x.offset_quarters)
 
-    # Extract explicit pedal marks (both standard MusicXML <pedal> and TextExpression Ped./*)
+    # Extract explicit TextExpression pedal marks (Ped./*); XML <pedal> events resolve after measure_bounds
     pedal_marks: list[ScorePedalMark] = []
-    for sm, em in raw_pedal_ranges or []:
-        pedal_marks.append(
-            ScorePedalMark(
-                measure_start=sm,
-                measure_end=max(sm, em),
-                offset_start_quarters=(sm - 1) * expected_quarters_default,
-                offset_end_quarters=em * expected_quarters_default,
-            )
-        )
     try:
         from music21 import expressions as m21_expr
 
         ped_starts: list[tuple[int, float]] = []
         for expr in s.recurse().getElementsByClass(m21_expr.TextExpression):
             txt = (expr.content or "").strip().lower()
-            off = float(expr.getOffsetInHierarchy(s))
+            off = _safe_offset_in_hierarchy(expr, s)
+            if off is None:
+                continue
             m_num = int(expr.measureNumber or 1)
             if "ped" in txt:
                 ped_starts.append((m_num, off))
@@ -284,9 +385,11 @@ def parse_music21_score(
             measures_in_part = list(part.makeMeasures().getElementsByClass(stream.Measure))
         for m in measures_in_part:
             m_num = int(m.number) if m.number is not None else 1
-            if m_num <= 0:
-                m_num = 1
-            m_start = float(m.getOffsetInHierarchy(s))
+            if m_num < 0:
+                m_num = 0
+            m_start = _safe_offset_in_hierarchy(m, s)
+            if m_start is None:
+                m_start = float(getattr(m, "offset", 0.0) or 0.0)
             m_ts = m.timeSignature or m.getContextByClass(meter.TimeSignature)
             exp_q = float(m_ts.barDuration.quarterLength) if m_ts else expected_quarters_default
             ts_str = m_ts.ratioString if m_ts else time_sig
@@ -296,10 +399,18 @@ def parse_music21_score(
             measure_actual_dur[m_num] = max(measure_actual_dur[m_num], m_len)
 
             for el in m.recurse().notes:
-                el_off = float(el.getOffsetInHierarchy(s))
-                el_beat = float(el.beat or 1.0)
-                el_dur = max(0.0625, float(el.quarterLength or 0.5))
+                el_off = _safe_offset_in_hierarchy(el, s)
+                if el_off is None:
+                    el_off = m_start + float(getattr(el, "offset", 0.0) or 0.0)
+                try:
+                    el_beat = float(el.beat or 1.0)
+                except Exception:
+                    el_beat = 1.0
+                is_grace = bool(getattr(el.duration, "isGrace", False))
+                el_dur = 0.08 if is_grace else max(0.0625, float(el.quarterLength or 0.125))
                 arts: list[str] = []
+                if is_grace:
+                    arts.append("grace")
                 for a in el.articulations:
                     if isinstance(a, (m21_art.Staccato, m21_art.Staccatissimo)):
                         arts.append("staccato")
@@ -311,8 +422,12 @@ def parse_music21_score(
                     arts.append("legato")
 
                 el_staff = getattr(el, "staff", None)
-                pitches = list(el.pitches) if isinstance(el, chord.Chord) else [el.pitch]
-                for p in pitches:
+                sub_items = (
+                    [(n_sub.pitch, getattr(n_sub, "tie", None) or getattr(el, "tie", None)) for n_sub in el.notes]
+                    if isinstance(el, chord.Chord)
+                    else [(el.pitch, getattr(el, "tie", None))]
+                )
+                for p, tie_obj in sub_items:
                     if el_staff in (1, "1"):
                         inferred_hand = "right"
                     elif el_staff in (2, "2"):
@@ -321,6 +436,22 @@ def parse_music21_score(
                         inferred_hand = default_hand
                     else:
                         inferred_hand = "right" if p.midi >= 60 else "left"
+                    hand_val = "right" if inferred_hand == "right" else "left"
+                    tie_type = getattr(tie_obj, "type", None) if tie_obj is not None else None
+                    if tie_type in ("continue", "stop"):
+                        # Extend the immediately preceding sounding note of the same hand+pitch instead of re-striking
+                        matched_prev = None
+                        for prev_n in reversed(raw_notes):
+                            if prev_n.hand == hand_val and prev_n.midi == int(p.midi):
+                                if abs((prev_n.offset_quarters + prev_n.duration_quarters) - el_off) <= 0.35:
+                                    matched_prev = prev_n
+                                    break
+                        if matched_prev is not None:
+                            matched_prev.duration_quarters = max(
+                                matched_prev.duration_quarters,
+                                (el_off - matched_prev.offset_quarters) + el_dur,
+                            )
+                            continue
                     raw_notes.append(
                         ScoreNote(
                             index=0,
@@ -329,18 +460,54 @@ def parse_music21_score(
                             beat=el_beat,
                             offset_quarters=el_off,
                             duration_quarters=el_dur,
-                            hand="right" if inferred_hand == "right" else "left",
+                            hand=hand_val,
                             articulations=list(arts),
                         )
                     )
 
-    raw_notes.sort(key=lambda n: (n.offset_quarters, -n.midi))
+    # Resolve raw XML <pedal> events using true measure start offsets (pickup-bar safe & beat-accurate!)
+    if raw_pedal_events:
+        for sm, sq, em, eq in raw_pedal_events:
+            sm_start = measure_bounds[sm][0] if sm in measure_bounds else (sm - 1) * expected_quarters_default
+            em_start = measure_bounds[em][0] if em in measure_bounds else (em - 1) * expected_quarters_default
+            off_start = sm_start + sq
+            off_end = em_start + eq
+            if off_end <= off_start + 0.05:
+                em_bound_end = measure_bounds[em][1] if em in measure_bounds else em_start + expected_quarters_default
+                off_end = max(off_start + 0.5, em_bound_end)
+            pedal_marks.append(
+                ScorePedalMark(
+                    measure_start=sm,
+                    measure_end=max(sm, em),
+                    offset_start_quarters=off_start,
+                    offset_end_quarters=off_end,
+                )
+            )
+    pedal_marks.sort(key=lambda pm: (pm.offset_start_quarters, pm.offset_end_quarters))
+
+    raw_notes.sort(key=lambda n: (n.offset_quarters, -n.midi, -n.duration_quarters))
+    # Deduplicate simultaneous unison voices (same hand + pitch + onset) keeping the longest duration
+    deduped_notes: list[ScoreNote] = []
+    seen_unison: set[tuple[str, int, int]] = set()
+    for n in raw_notes:
+        ukey = (n.hand, n.midi, round(n.offset_quarters * 20))
+        if ukey in seen_unison:
+            continue
+        seen_unison.add(ukey)
+        deduped_notes.append(n)
+    raw_notes = deduped_notes
     for i, n in enumerate(raw_notes):
         n.index = i
 
-    # Melody skyline tagging: highest note at each onset cluster (within 0.05q) is melody
+    # Melody skyline tagging: in two-hand piano scores, restrict melody skyline to right-hand notes
+    # so off-beat left-hand accompaniment arpeggios are never promoted above the singing melody!
+    has_rh_notes = any(n.hand == "right" for n in raw_notes)
     onset_buckets: dict[int, list[ScoreNote]] = defaultdict(list)
     for n in raw_notes:
+        if has_rh_notes and n.hand != "right":
+            continue
+        if "grace" in n.articulations:
+            continue
         bucket = round(n.offset_quarters * 20)
         onset_buckets[bucket].append(n)
     for bucket_notes in onset_buckets.values():

@@ -400,6 +400,14 @@ export async function requestByokVisionMarkings(
 
 export function extractMeasureCitations(text: string): number[] {
   const nums = new Set<number>();
+  const rangeRe = /\[m\.?\s*(\d{1,3})\s*[-–—~]\s*(?:m\.?\s*)?(\d{1,3})\]/gi;
+  let rm: RegExpExecArray | null = null;
+  while ((rm = rangeRe.exec(text)) !== null) {
+    const a = Number(rm[1]);
+    const b = Number(rm[2]);
+    if (Number.isInteger(a) && a >= 1 && a <= 999) nums.add(a);
+    if (Number.isInteger(b) && b >= 1 && b <= 999) nums.add(b);
+  }
   const re = /(?:\[m\.?\s*(\d{1,3})\]|\bm\.\s*(\d{1,3})\b)/gi;
   let match: RegExpExecArray | null = null;
   while ((match = re.exec(text)) !== null) {

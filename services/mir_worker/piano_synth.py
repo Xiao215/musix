@@ -118,16 +118,27 @@ def build_preview_plan(
             elif bpm_val is not None:
                 running_base_bpm = bpm_val
                 m_bpm = running_base_bpm
-        elif (
-            apply_overlays
-            and genre_profile in ("pop_acg", "classical")
-            and idx == total_measures - 1
-            and total_measures >= 4
-        ):
-            m_bpm = running_base_bpm * 0.90
+        else:
+            # Gentle concert rubato: subtle phrase breathing across 4-bar phrases & cadence tapering
+            if genre_profile in ("classical", "pop_acg") and total_measures >= 4:
+                if idx == total_measures - 1:
+                    m_bpm = running_base_bpm * 0.86
+                elif idx == total_measures - 2:
+                    m_bpm = running_base_bpm * 0.94
+                elif total_measures >= 8:
+                    phrase_pos = idx % 4
+                    # Subtle agogic swell in mid-phrase (bars 2-3), gentle breath at bar 4 cadence
+                    phrase_scale = (0.985, 1.015, 1.01, 0.965)[phrase_pos]
+                    m_bpm = running_base_bpm * phrase_scale
 
         sec_per_q = 60.0 / max(36.0, m_bpm)
-        bar_q = max(0.5, float(m.expected_quarters or 4.0))
+        # Honor actual measure span (critical for pickup/anacrusis bars like Chopin Op. 9 No. 1 m.1!)
+        if idx + 1 < total_measures:
+            next_start = float(score.measures[idx + 1].start_quarters)
+            span_q = next_start - float(m.start_quarters)
+            bar_q = span_q if 0.25 <= span_q <= max(12.0, float(m.expected_quarters or 4.0) * 1.5) else max(0.5, float(m.expected_quarters or 4.0))
+        else:
+            bar_q = max(0.5, float(m.expected_quarters or 4.0))
         bar_dur = bar_q * sec_per_q
 
         measure_starts_sec[m.measure] = cursor_sec
@@ -145,25 +156,66 @@ def build_preview_plan(
         sec_per_q = 60.0 / max(36.0, measure_bpms.get(m_num, base_bpm))
         return measure_starts_sec.get(m_num, lead_in_sec) + rel_q * sec_per_q
 
-    # Build expressive note events preserving mid-bar explicit dynamics, crescendo wedges, and melody voicing
+    # Build expressive note events preserving mid-bar explicit dynamics, crescendo wedges,
+    # true concert piano hand voicing (singing RH melody, warm LH bass root, hushed LH inner arpeggios),
+    # portato vs staccato articulation, and subtle melodic phrasing.
     cresc_spans = [
         d for d in score.dynamics if d.marking in ("cresc.", "dim.") and d.end_offset_quarters
     ]
-    perf_notes: list[PerformedNote] = []
+    lh_bass_by_halfbar: dict[tuple[int, int], int] = {}
     for n in score.notes:
+        if n.hand == "left":
+            m_obj = measure_by_num.get(n.measure)
+            half_len = max(1.5, (m_obj.expected_quarters if m_obj else 4.0) * 0.5)
+            half_idx = int(max(0.0, n.beat - 1.0) // half_len)
+            key_hb = (n.measure, half_idx)
+            if key_hb not in lh_bass_by_halfbar or n.midi < lh_bass_by_halfbar[key_hb]:
+                lh_bass_by_halfbar[key_hb] = n.midi
+
+    melody_midis = [n.midi for n in score.notes if n.is_melody]
+    melody_center = (sum(melody_midis) / len(melody_midis)) if melody_midis else 72.0
+
+    # Pre-index consecutive grace notes preceding the same (hand, beat) so multi-note grace runs
+    # flick cleanly one-by-one right before the principal beat instead of crashing onto the chord!
+    grace_groups: dict[tuple[str, int], list[int]] = defaultdict(list)
+    for idx_n, n in enumerate(score.notes):
+        if "grace" in n.articulations:
+            grace_groups[(n.hand, round(n.offset_quarters * 20))].append(idx_n)
+    grace_pre_offset_sec: dict[int, float] = {}
+    for idxs in grace_groups.values():
+        count = len(idxs)
+        step = 0.072 if count == 1 else 0.058
+        for pos, note_idx in enumerate(idxs):
+            grace_pre_offset_sec[note_idx] = (count - pos) * step
+
+    perf_notes: list[PerformedNote] = []
+    for idx_n, n in enumerate(score.notes):
         if hands == "right" and n.hand != "right":
             continue
         if hands == "left" and n.hand != "left":
             continue
 
+        is_grace = "grace" in n.articulations
         onset = _quarter_to_sec(n.measure, n.offset_quarters)
         sec_per_q = 60.0 / max(36.0, measure_bpms.get(n.measure, base_bpm))
-        art_scale = (
-            0.46
-            if "staccato" in n.articulations
-            else (0.98 if "legato" in n.articulations or "tenuto" in n.articulations else 0.88)
-        )
-        dur = max(0.07, n.duration_quarters * sec_per_q * art_scale)
+
+        if is_grace:
+            pre_shift = grace_pre_offset_sec.get(idx_n, 0.072)
+            onset = max(0.02, onset - pre_shift)
+            dur = min(0.11, max(0.065, pre_shift * 1.15))
+        else:
+            has_stacc = "staccato" in n.articulations
+            has_legato = "legato" in n.articulations or "tenuto" in n.articulations
+            if has_stacc and has_legato:
+                # Portato (dot under slur — e.g. Chopin Nocturne m.2): singing detached touch, not dry staccato
+                art_scale = 0.80
+            elif has_stacc:
+                art_scale = 0.52
+            elif has_legato:
+                art_scale = 1.05
+            else:
+                art_scale = 0.95
+            dur = max(0.08, n.duration_quarters * sec_per_q * art_scale)
 
         # If an overlay overrides this measure's dynamic use it; otherwise respect note-level expected dynamic!
         if n.measure in measure_has_overlay_dyn:
@@ -182,28 +234,53 @@ def build_preview_plan(
                 prog = max(0.0, min(1.0, (n.offset_quarters - w.offset_quarters) / span))
                 base_norm += (0.20 * prog) if w.marking == "cresc." else (-0.18 * prog)
 
-        melody_lift = 11.0 if n.is_melody else (-5.0 if n.hand == "left" else 0.0)
+        # Concert voicing: singing melody on top, warm bass anchor, velvet hushed inner accompaniment
+        if is_grace:
+            # Delicate ornamental flick slightly softer than the principal melody note it leads into
+            voicing_shift = 4.0 if n.hand == "right" else -10.0
+        elif n.is_melody:
+            contour_shape = max(-4.0, min(6.0, (n.midi - melody_center) * 0.45))
+            voicing_shift = 13.0 + contour_shape
+            # Tiny expressive cantabile rubato breathing on lyrical melody notes (<= 10ms)
+            if genre_profile == "classical" and n.duration_quarters >= 0.75:
+                onset += 0.008
+        elif n.hand == "left":
+            m_obj = measure_by_num.get(n.measure)
+            half_len = max(1.5, (m_obj.expected_quarters if m_obj else 4.0) * 0.5)
+            half_idx = int(max(0.0, n.beat - 1.0) // half_len)
+            is_bass_root = lh_bass_by_halfbar.get((n.measure, half_idx)) == n.midi
+            voicing_shift = -5.0 if is_bass_root else -16.0
+        else:
+            # Right-hand inner chord tones tucked cleanly under melody
+            voicing_shift = -6.0
+
         accent_lift = (
-            10.0 if "accent" in n.articulations else (3.0 if abs(n.beat - 1.0) < 0.1 else 0.0)
+            10.0
+            if "accent" in n.articulations
+            else (
+                2.5
+                if not is_grace and abs(n.beat - 1.0) < 0.1 and (n.is_melody or n.hand == "left")
+                else 0.0
+            )
         )
-        vel = 30.0 + max(0.05, min(1.0, base_norm)) * 72.0 + melody_lift + accent_lift
-        vel = max(20.0, min(122.0, vel))
+        vel = 28.0 + max(0.05, min(1.0, base_norm)) * 70.0 + voicing_shift + accent_lift
+        vel = max(18.0, min(120.0, vel))
 
         perf_notes.append(
             PerformedNote(midi=n.midi, onset_sec=onset, offset_sec=onset + dur, velocity=vel)
         )
 
-    # Combine explicit score pedals (honoring mid-bar offset_end_quarters) + multi-beat overlay AI pedals
+    # Combine explicit score pedals (honoring exact mid-bar offset_start/end_quarters) + overlay AI pedals
     pedals: list[PerformedPedal] = []
     pedaled_measures: set[int] = set()
 
     for pm in score.pedal_marks:
         m_s = pm.measure_start
         m_e = pm.measure_end
-        p_on = _quarter_to_sec(m_s, pm.offset_start_quarters) + 0.03
+        p_on = _quarter_to_sec(m_s, pm.offset_start_quarters) + 0.025
         end_from_q = _quarter_to_sec(m_e, pm.offset_end_quarters)
-        bar_end_cap = measure_ends_sec.get(m_e, end_from_q) - 0.05
-        p_off = max(p_on + 0.25, min(end_from_q, bar_end_cap) if end_from_q > p_on + 0.1 else bar_end_cap)
+        bar_end_cap = measure_ends_sec.get(m_e, end_from_q) - 0.04
+        p_off = max(p_on + 0.18, min(end_from_q - 0.03, bar_end_cap) if end_from_q > p_on + 0.1 else bar_end_cap)
         pedals.append(PerformedPedal(onset_sec=p_on, offset_sec=p_off, depth=0.92))
         for m_i in range(m_s, m_e + 1):
             pedaled_measures.add(m_i)
@@ -293,65 +370,79 @@ def synthesize_expressive_piano_wav(
 
         t = np.arange(render_len, dtype=np.float64) / sample_rate
         vel_norm = max(0.05, min(1.0, n.velocity / 127.0))
-        amp = (vel_norm ** 1.45) * (0.92 if n.midi >= 60 else 1.0)
+        amp = (vel_norm ** 1.40) * (0.90 if n.midi >= 60 else 1.05)
 
-        register_scale = 0.55 + 1.15 * max(0.0, min(1.0, (n.midi - 24) / 72.0))
+        # Register-dependent decay & harmonic richness (bass strings sing longer with richer upper partials)
+        reg_pos = max(0.0, min(1.0, (n.midi - 24) / 72.0))
+        register_scale = 0.48 + 1.25 * reg_pos
         if is_pedaled:
-            register_scale *= 0.72
+            register_scale *= 0.68
 
-        inharm_b = 0.00018 * (1.0 + max(0.0, (n.midi - 48) / 40.0))
-        brightness = 0.35 + 0.95 * vel_norm
-        partials = [
-            (1, 1.00, 1.35 * register_scale),
-            (2, 0.46 * brightness, 2.30 * register_scale),
-            (3, 0.22 * brightness, 3.60 * register_scale),
-            (4, 0.11 * (brightness ** 1.2), 5.20 * register_scale),
-            (5, 0.055 * (brightness ** 1.4), 7.00 * register_scale),
-            (6, 0.025 * (brightness ** 1.5), 9.20 * register_scale),
-        ]
+        inharm_b = 0.00014 * (1.0 + max(0.0, (n.midi - 48) / 36.0))
+        brightness = 0.30 + 0.95 * (vel_norm ** 0.9)
+        max_partials = 10 if n.midi < 54 else (8 if n.midi < 72 else 5)
 
         sig = np.zeros(render_len, dtype=np.float64)
-        for h_idx, h_amp, h_decay in partials:
+        for h_idx in range(1, max_partials + 1):
             h_freq = freq * h_idx * math.sqrt(1.0 + inharm_b * (h_idx * h_idx))
-            if h_freq >= sample_rate * 0.44:
-                continue
-            if h_idx <= 2:
-                sig += (
-                    0.55 * h_amp * np.sin(2.0 * math.pi * h_freq * t)
-                    + 0.45 * h_amp * np.sin(2.0 * math.pi * (h_freq * 1.0006) * t + 0.25)
-                ) * np.exp(-h_decay * t)
+            if h_freq >= sample_rate * 0.43:
+                break
+            # Natural piano spectral rolloff: bass notes have a strong 2nd/3rd partial, treble is purer
+            if h_idx == 1:
+                h_amp = 0.85 if n.midi < 44 else 1.0
             else:
-                sig += h_amp * np.sin(2.0 * math.pi * h_freq * t) * np.exp(-h_decay * t)
+                h_amp = (brightness ** (0.7 + 0.22 * h_idx)) / (h_idx ** (1.35 + 0.35 * reg_pos))
+            # Two-stage piano decay: fast prompt attack + slow warm singing aftersound
+            fast_d = (1.6 + 1.45 * (h_idx - 1)) * register_scale
+            slow_d = (0.38 + 0.48 * (h_idx - 1)) * register_scale
+            decay_env = 0.58 * np.exp(-fast_d * t) + 0.42 * np.exp(-slow_d * t)
 
-        hammer_len = min(render_len, int(0.014 * sample_rate))
-        if hammer_len > 4:
+            if h_idx <= 3:
+                # 3-string unison chorus detuning for warm concert-grand shimmer
+                sig += (
+                    0.46 * h_amp * np.sin(2.0 * math.pi * h_freq * t)
+                    + 0.32 * h_amp * np.sin(2.0 * math.pi * (h_freq * 1.00045) * t + 0.31)
+                    + 0.22 * h_amp * np.sin(2.0 * math.pi * (h_freq * 0.99962) * t + 0.77)
+                ) * decay_env
+            else:
+                sig += h_amp * np.sin(2.0 * math.pi * h_freq * t + 0.19 * h_idx) * decay_env
+
+        # Soft woody felt-hammer thump (deterministic low-passed noise burst instead of a metallic sine beep)
+        hammer_len = min(render_len, int(0.016 * sample_rate))
+        if hammer_len > 6:
             ht = t[:hammer_len]
-            hammer = (
-                0.08
-                * vel_norm
-                * np.sin(2.0 * math.pi * min(1400.0, freq * 2.5) * ht)
-                * np.exp(-260.0 * ht)
-            )
-            sig[:hammer_len] += hammer
+            rng = np.random.default_rng(n.midi * 97 + start_idx)
+            raw_noise = rng.standard_normal(hammer_len)
+            # Smooth 5-point moving average acts as a warm low-pass felt filter
+            felt = np.convolve(raw_noise, np.array([0.1, 0.2, 0.4, 0.2, 0.1]), mode="same")
+            sig[:hammer_len] += 0.055 * vel_norm * felt * np.exp(-240.0 * ht)
 
-        attack_samples = min(render_len, max(1, int(0.0045 * sample_rate)))
+        attack_samples = min(render_len, max(1, int(0.0055 * sample_rate)))
         env = np.ones(render_len, dtype=np.float64)
-        env[:attack_samples] = np.linspace(0.0, 1.0, attack_samples) ** 0.7
+        env[:attack_samples] = np.linspace(0.0, 1.0, attack_samples) ** 0.75
         rel_start = min(render_len, int(dur_sec * sample_rate))
         if rel_start < render_len:
-            env[rel_start:] = np.linspace(1.0, 0.0, render_len - rel_start) ** 2.2
+            env[rel_start:] = np.linspace(1.0, 0.0, render_len - rel_start) ** 2.4
 
         audio[start_idx : start_idx + render_len] += amp * sig * env
 
-    # Fast O(6 * N) sparse early-reflection tap accumulation (exact match to 6-tap IR, ~1000x faster than np.convolve)
+    # Lush multi-tap concert hall early + diffuse tail reflections
     wet = audio.copy()
-    for delay_ms, gain in [(17, 0.14), (33, 0.10), (54, 0.07), (89, 0.045), (142, 0.025)]:
+    for delay_ms, gain in [
+        (19, 0.13),
+        (37, 0.10),
+        (61, 0.075),
+        (97, 0.055),
+        (149, 0.038),
+        (211, 0.024),
+        (293, 0.014),
+    ]:
         idx = int(delay_ms * sample_rate / 1000.0)
         if 0 < idx < len(wet):
             wet[idx:] += gain * audio[:-idx]
 
     peak = float(np.max(np.abs(wet)))
     if peak > 1e-6:
-        wet = np.tanh((wet / peak) * 1.15) * 0.88
+        wet = np.tanh((wet / peak) * 1.10) * 0.88
 
     return audio_to_wav_bytes(wet.astype(np.float32), sample_rate)

@@ -1,8 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
+  AlertCircle,
   AtSign,
   Award,
   BookOpen,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Download,
   FileAudio,
   Hash,
   Loader2,
@@ -13,10 +18,11 @@ import {
   Settings,
   Sparkles,
   Wand2,
+  Wrench,
   X,
 } from "lucide-react";
 import {
-  requestByokAssistantReply,
+  type AgentToolTraceEntry,
   type AppSettings,
   type AssistantAction,
   type AssistantContextRef,
@@ -24,17 +30,18 @@ import {
   type PracticeSessionSummary,
   type WorkWithEditions,
 } from "@musix/music-core";
-import { askMusicAssistant } from "../api/client";
+import { runMusicAgent } from "../api/client";
 
 export interface AiSidePanelMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
   refs?: AssistantContextRef[];
-  source?: "music_theory_engine" | "byok_llm";
+  source?: "music_theory_engine" | "byok_llm" | "byok_agent";
   model?: string;
   contextSummary?: string;
   actions?: AssistantAction[];
+  toolTrace?: AgentToolTraceEntry[];
   fallbackNote?: string;
 }
 
@@ -52,6 +59,7 @@ interface AiSidePanelProps {
   onOpenAiSettings: () => void;
   onJumpToMeasure: (measure: number) => void;
   onExecuteAction: (action: AssistantAction) => void;
+  onEditionsMutated?: (editionIds: string[]) => void;
 }
 
 /**
@@ -63,7 +71,8 @@ function renderInlineTokens(
   keyPrefix: string,
   onClickMeasure: (m: number) => void
 ): ReactNode[] {
-  const tokenRe = /(\[m\.?\s*(\d{1,3})\]|\*\*([^*]+)\*\*|`([^`]+)`|\*([^*]+)\*)/g;
+  const tokenRe =
+    /(\[m\.?\s*(\d{1,3})(?:\s*[-–—~]\s*(?:m\.?\s*)?(\d{1,3}))?\]|\*\*([^*]+)\*\*|`([^`]+)`|\*([^*]+)\*)/g;
   const parts: ReactNode[] = [];
   let lastIdx = 0;
   let match: RegExpExecArray | null = null;
@@ -75,34 +84,36 @@ function renderInlineTokens(
     }
     seq += 1;
     if (match[2]) {
-      const mNum = Number(match[2]);
+      const mStart = Number(match[2]);
+      const mEnd = match[3] ? Number(match[3]) : null;
+      const chipLabel = mEnd && mEnd !== mStart ? `m.${mStart}–${mEnd}` : `m.${mStart}`;
       parts.push(
         <button
           key={`${keyPrefix}-m-${seq}`}
           type="button"
           className="ai-measure-chip mono"
-          onClick={() => onClickMeasure(mNum)}
-          title={`Jump to measure ${mNum}`}
+          onClick={() => onClickMeasure(mStart)}
+          title={`Jump to ${chipLabel}`}
         >
-          m.{mNum}
+          {chipLabel}
         </button>
-      );
-    } else if (match[3]) {
-      parts.push(
-        <strong key={`${keyPrefix}-b-${seq}`}>
-          {renderInlineTokens(match[3], `${keyPrefix}-b-${seq}`, onClickMeasure)}
-        </strong>
       );
     } else if (match[4]) {
       parts.push(
-        <code key={`${keyPrefix}-c-${seq}`} className="ai-inline-code mono">
-          {match[4]}
-        </code>
+        <strong key={`${keyPrefix}-b-${seq}`}>
+          {renderInlineTokens(match[4], `${keyPrefix}-b-${seq}`, onClickMeasure)}
+        </strong>
       );
     } else if (match[5]) {
       parts.push(
+        <code key={`${keyPrefix}-c-${seq}`} className="ai-inline-code mono">
+          {match[5]}
+        </code>
+      );
+    } else if (match[6]) {
+      parts.push(
         <em key={`${keyPrefix}-i-${seq}`}>
-          {renderInlineTokens(match[5], `${keyPrefix}-i-${seq}`, onClickMeasure)}
+          {renderInlineTokens(match[6], `${keyPrefix}-i-${seq}`, onClickMeasure)}
         </em>
       );
     }
@@ -168,6 +179,54 @@ function mergeContextRefs(
   return next;
 }
 
+function AgentToolTraceBlock({ trace }: { trace: AgentToolTraceEntry[] }) {
+  const [expanded, setExpanded] = useState(false);
+  if (trace.length === 0) return null;
+  const okCount = trace.filter((t) => t.ok).length;
+  return (
+    <div className="ai-tool-trace">
+      <button
+        type="button"
+        className="ai-tool-trace-toggle"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+      >
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+          <Wrench size={11.5} />
+          <span>
+            Music Agent ran {trace.length} tool{trace.length === 1 ? "" : "s"} ({okCount}/{trace.length} ok)
+          </span>
+        </span>
+        {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+      </button>
+      {expanded && (
+        <div className="ai-tool-trace-list">
+          {trace.map((entry, idx) => (
+            <div key={`${entry.name}-${idx}`} className="ai-tool-trace-item">
+              <span
+                className="ai-tool-trace-status"
+                style={{ color: entry.ok ? "var(--tone-good)" : "var(--tone-bad)" }}
+                aria-hidden="true"
+              >
+                {entry.ok ? <CheckCircle2 size={11.5} /> : <AlertCircle size={11.5} />}
+              </span>
+              <span style={{ minWidth: 0, flex: 1 }}>
+                <span style={{ fontWeight: 600 }}>{entry.label}</span>
+                {entry.summary ? (
+                  <span style={{ color: "var(--ink-muted)" }}> — {entry.summary}</span>
+                ) : null}
+              </span>
+              <span className="mono" style={{ fontSize: 10, color: "var(--ink-muted)", flexShrink: 0 }}>
+                {entry.durationMs}ms
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function AiSidePanel({
   open,
   onClose,
@@ -182,6 +241,7 @@ export function AiSidePanel({
   onOpenAiSettings,
   onJumpToMeasure,
   onExecuteAction,
+  onEditionsMutated,
 }: AiSidePanelProps) {
   const [messages, setMessages] = useState<AiSidePanelMessage[]>([]);
   const [input, setInput] = useState("");
@@ -466,45 +526,31 @@ export function AiSidePanel({
       const sessionRef = effectiveRefs.find((r) => r.kind === "session");
       const includeQualityJudge = effectiveRefs.some((r) => r.kind === "sheet_quality");
 
-      const baseRes = await askMusicAssistant({
+      const agentRes = await runMusicAgent({
         question: questionText,
         editionIds,
         measureStart: measureRef?.measureStart ?? null,
         measureEnd: measureRef?.measureEnd ?? null,
         sessionId: sessionRef?.sessionId ?? null,
         includeQualityJudge,
+        history: historySnapshot,
+        useByok: byokConfigured,
       });
 
-      let finalAnswer = baseRes.answer;
-      let finalSource = baseRes.source;
-      let finalModel = baseRes.model;
-      let fallbackNote: string | undefined;
-
-      if (byokConfigured) {
-        const byokRes = await requestByokAssistantReply(
-          baseRes.groundedSystemPrompt,
-          baseRes.groundedUserPrompt,
-          historySnapshot,
-          settings
-        );
-        if (byokRes && byokRes.answer && !byokRes.error) {
-          finalAnswer = byokRes.answer;
-          finalSource = "byok_llm";
-          finalModel = byokRes.model;
-        } else if (byokRes?.error) {
-          fallbackNote = `BYOK fallback (${byokRes.error}) — answered via local Music Theory Engine.`;
-        }
+      if (agentRes.mutatedEditionIds && agentRes.mutatedEditionIds.length > 0) {
+        onEditionsMutated?.(agentRes.mutatedEditionIds);
       }
 
       const assistantMsg: AiSidePanelMessage = {
         id: `a-${Date.now()}`,
         role: "assistant",
-        content: finalAnswer,
-        source: finalSource,
-        model: finalModel,
-        contextSummary: baseRes.contextSummary,
-        actions: baseRes.actions,
-        fallbackNote,
+        content: agentRes.answer,
+        source: agentRes.source,
+        model: agentRes.model,
+        contextSummary: agentRes.contextSummary,
+        actions: agentRes.actions,
+        toolTrace: agentRes.toolTrace,
+        fallbackNote: agentRes.fallbackNote,
       };
       setMessages((prev) => [...prev, assistantMsg]);
     } catch (err) {
@@ -556,9 +602,9 @@ export function AiSidePanel({
 
   const starterPrompts = useMemo(() => {
     const items: Array<{ text: string; attach?: "session" | "sheet_quality" }> = [
+      { text: "Auto-tag my music sheets" },
       { text: "How should I pedal this piece?" },
-      { text: "Explain the chord progression bar-by-bar" },
-      { text: "What are the trickiest leaps or dynamics here?" },
+      { text: "Find technical hotspots & add fingering hints" },
     ];
     if (activeSession) {
       items.push({
@@ -567,8 +613,7 @@ export function AiSidePanel({
       });
     } else {
       items.push({
-        text: "Judge this sheet's quality & missing markings",
-        attach: "sheet_quality",
+        text: "Explain the chord progression bar-by-bar",
       });
     }
     return items;
@@ -608,7 +653,7 @@ export function AiSidePanel({
                 }}
               >
                 {byokConfigured
-                  ? `BYOK · ${settings.ai.coachModel}`
+                  ? `Agent · ${settings.ai.coachModel}`
                   : "Local Music Theory Engine"}
               </div>
             </div>
@@ -701,6 +746,8 @@ export function AiSidePanel({
                   <span className="section-label">
                     {msg.role === "user"
                       ? "You"
+                      : msg.source === "byok_agent"
+                      ? `Agent · ${msg.model || "BYOK"}`
                       : msg.source === "byok_llm"
                       ? `AI · ${msg.model || "BYOK"}`
                       : "Musix Theory Engine"}
@@ -720,6 +767,10 @@ export function AiSidePanel({
                       </span>
                     ))}
                   </div>
+                )}
+
+                {msg.role === "assistant" && msg.toolTrace && msg.toolTrace.length > 0 && (
+                  <AgentToolTraceBlock trace={msg.toolTrace} />
                 )}
 
                 {msg.role === "assistant" ? (
@@ -754,6 +805,8 @@ export function AiSidePanel({
                           <Repeat size={12} />
                         ) : act.kind === "auto_annotate" ? (
                           <Sparkles size={12} />
+                        ) : act.kind === "import_catalog" ? (
+                          <Download size={12} />
                         ) : (
                           <Wand2 size={12} />
                         )}
@@ -770,7 +823,9 @@ export function AiSidePanel({
             <div className="ai-msg-card role-assistant">
               <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--ink-secondary)" }}>
                 <Loader2 size={13} className="spin" />
-                Inspecting referenced sheet measures and harmony...
+                {byokConfigured
+                  ? "Music Agent running score & MIR tools..."
+                  : "Inspecting referenced sheet measures and harmony..."}
               </div>
             </div>
           )}

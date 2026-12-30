@@ -555,6 +555,7 @@ def apply_refinements_to_musicxml(
     accepted_dynamics: list[dict] | None = None,
     accepted_pedals: list[dict] | None = None,
     accepted_tempos: list[dict] | None = None,
+    accepted_fingerings: list[dict] | None = None,
 ) -> tuple[bytes, int]:
     """Materialize accepted score diffs, dynamics, pedal marks, and tempo/rubato markings into canonical MusicXML."""
     sc = converter.parseData(xml_bytes, format="musicxml")
@@ -696,8 +697,12 @@ def apply_refinements_to_musicxml(
                 if idx_b + 1 < len(sorted_beats)
                 else max(start_off + 0.5, m_dur - 0.5)
             )
-            m_obj.insert(start_off, expressions.TextExpression("Ped."))
-            m_obj.insert(next_off, expressions.TextExpression("*"))
+            ped_on = expressions.TextExpression("Ped.")
+            ped_on.placement = "below"
+            ped_off = expressions.TextExpression("*")
+            ped_off.placement = "below"
+            m_obj.insert(start_off, ped_on)
+            m_obj.insert(next_off, ped_off)
             existing_ped_offsets.append(start_off)
             applied_changes += 1
 
@@ -734,6 +739,25 @@ def apply_refinements_to_musicxml(
         )
         if tag_to_add and tag_to_add not in existing_texts:
             m_obj.insert(beat_off, expressions.TextExpression(tag_to_add))
+            applied_changes += 1
+
+    # 5. Apply accepted Fingering hints onto target staff/measure/beat (deduplicated)
+    for f_item in accepted_fingerings or []:
+        target_m = int(f_item.get("measure") or 0)
+        label = str(f_item.get("label") or "").strip()[:48]
+        if target_m < 1 or not label:
+            continue
+        target_part = lh_part if label.lower().startswith("lh") else rh_part
+        m_obj = target_part.measure(target_m)
+        if m_obj is None:
+            continue
+        beat_off = max(0.0, float(f_item.get("beat") or 1.0) - 1.0)
+        existing_texts = {
+            str(te.content).strip().lower()
+            for te in m_obj.getElementsByClass(expressions.TextExpression)
+        }
+        if label.lower() not in existing_texts:
+            m_obj.insert(beat_off, expressions.TextExpression(label))
             applied_changes += 1
 
     exporter = m21ToXml.GeneralObjectExporter(sc)

@@ -30,6 +30,8 @@ interface AnalysisInspectorProps {
   coachingLoading: boolean;
   coachingError: string | null;
   byokConfigured: boolean;
+  analyzing?: boolean;
+  onTrySampleTake?: () => void;
   onOpenSettings: () => void;
 }
 
@@ -51,6 +53,8 @@ export function AnalysisInspector({
   coachingLoading,
   coachingError,
   byokConfigured,
+  analyzing = false,
+  onTrySampleTake,
   onOpenSettings,
 }: AnalysisInspectorProps) {
   const [categoryFilter, setCategoryFilter] = useState<"all" | IssueCategory>("all");
@@ -73,9 +77,21 @@ export function AnalysisInspector({
             Ready for Your First Take
           </div>
           <p style={{ margin: 0, fontSize: 13, maxWidth: 260 }}>
-            Record with your microphone, connect a MIDI piano, upload an audio file, or run a
-            1-click Demo Take to inspect dynamics, sustain pedaling, and phrasing.
+            Record with your microphone, connect a MIDI piano, or upload an audio recording to
+            inspect pitch accuracy, rhythm, dynamics, sustain pedaling, and voicing.
           </p>
+          {onTrySampleTake && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{ marginTop: 8 }}
+              disabled={analyzing}
+              onClick={onTrySampleTake}
+            >
+              {analyzing ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
+              {analyzing ? "Analyzing..." : "Try a Sample Take"}
+            </button>
+          )}
         </div>
       </aside>
     );

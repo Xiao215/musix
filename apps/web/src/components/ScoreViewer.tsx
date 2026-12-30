@@ -1,95 +1,239 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { OpenSheetMusicDisplay as OSMDType } from "opensheetmusicdisplay";
+import { ArrowDown, ArrowUp, Loader2, Minimize2 } from "lucide-react";
+import type { EditionSummary, PreviewMeasureTiming } from "@musix/music-core";
+import { sanitizeMusicXmlForDisplay } from "../utils/sanitizeMusicXml";
 import {
-  AlertTriangle,
-  CheckCircle2,
-  Layers,
-  Loader2,
-  Sparkles,
-  ZoomIn,
-  ZoomOut,
-} from "lucide-react";
-import {
-  scoreTone,
-  type EditionSummary,
-  type MeasureBreakdown,
-  type PreviewMeasureTiming,
-} from "@musix/music-core";
+  buildTimedNoteheads,
+  indexEngravedNoteheads,
+  remeasureNoteheadCoords,
+  renderScoreFxFrame,
+  type IndexedNotehead,
+} from "../utils/scoreFx";
+
+interface CachedEngraving {
+  html: string;
+  notes: IndexedNotehead[];
+}
+
+// Cache engraved OSMD HTML + notehead coordinates so switching tabs is instant (0ms)
+const MAX_SCORE_CACHE = 12;
+const scoreRenderCache = new Map<string, CachedEngraving>();
+
+function makeCacheKey(editionId: string, xmlLen: number, zoom: number, width: number): string {
+  const widthBucket = Math.round(width / 40) * 40;
+  return `${editionId}:${xmlLen}:${Math.round(zoom * 100)}:${widthBucket}`;
+}
+
+function putScoreCache(key: string, entry: CachedEngraving) {
+  scoreRenderCache.delete(key);
+  scoreRenderCache.set(key, entry);
+  while (scoreRenderCache.size > MAX_SCORE_CACHE) {
+    const oldest = scoreRenderCache.keys().next().value;
+    if (oldest) scoreRenderCache.delete(oldest);
+  }
+}
 
 interface ScoreViewerProps {
+  workTitle?: string;
+  composer?: string;
   edition: EditionSummary;
   musicXml: string | null;
   loadingXml: boolean;
-  defaultZoom?: number;
-  measureBreakdown: MeasureBreakdown[];
-  previewTimings?: PreviewMeasureTiming[];
-  playingMeasure?: number | null;
-  selectedMeasure: number | null;
-  onSelectMeasure: (measure: number, startSec?: number) => void;
-  onSeekPreviewMeasure?: (measure: number, startSec: number) => void;
-  showHeatmap: boolean;
-  onToggleHeatmap: () => void;
-  onToggleOverlay?: (overlayId: string, visible: boolean) => void;
-  onOverlayItemStatus?: (
-    overlayId: string,
-    itemId: string,
-    status: "accepted" | "rejected"
-  ) => void;
-  onAcceptAllOverlayItems?: (overlayId: string) => void;
-  onAutoAnnotate?: () => void;
-  autoAnnotating?: boolean;
-  onAskAiMeasure?: (measure: number) => void;
+  zoom: number;
+  fullscreen?: boolean;
+  onToggleFullscreen?: () => void;
+  topBar?: ReactNode;
+  playTime?: number;
+  isPlaying?: boolean;
+  measureTimings?: PreviewMeasureTiming[];
+  onSeekTime?: (targetSec: number) => void;
 }
 
 export function ScoreViewer({
+  workTitle,
+  composer,
   edition,
   musicXml,
   loadingXml,
-  defaultZoom = 0.9,
-  measureBreakdown,
-  previewTimings = [],
-  playingMeasure = null,
-  selectedMeasure,
-  onSelectMeasure,
-  onSeekPreviewMeasure,
-  showHeatmap,
-  onToggleHeatmap,
-  onToggleOverlay,
-  onOverlayItemStatus,
-  onAcceptAllOverlayItems,
-  onAutoAnnotate,
-  autoAnnotating = false,
-  onAskAiMeasure,
+  zoom,
+  fullscreen = false,
+  onToggleFullscreen,
+  topBar,
+  playTime = 0,
+  isPlaying = false,
+  measureTimings,
+  onSeekTime,
 }: ScoreViewerProps) {
+  const stageWrapRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const fxCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const osmdRef = useRef<OSMDType | null>(null);
+  const osmdHostRef = useRef<HTMLDivElement | null>(null);
   const loadedXmlRef = useRef<string | null>(null);
-  const [zoom, setZoom] = useState(defaultZoom);
+  const zoomRef = useRef<number>(zoom);
+  const editionIdRef = useRef<string>(edition.id);
+
+  const notesIndexRef = useRef<IndexedNotehead[]>([]);
+  const noteElMapRef = useRef<Map<number, Element>>(new Map());
+  const litIdsRef = useRef<Set<number>>(new Set());
+  const lastAutoScrollYRef = useRef<number | null>(null);
+  const latestActiveYRef = useRef<number | null>(null);
+  const prevPlayTimeRef = useRef<number>(playTime);
+  const prevIsPlayingRef = useRef<boolean>(isPlaying);
+  const [renderRev, setRenderRev] = useState(0);
+  const [autoFollow, setAutoFollow] = useState(true);
+  const [followDirection, setFollowDirection] = useState<"up" | "down">("down");
+
+  zoomRef.current = zoom;
+  editionIdRef.current = edition.id;
+
+  const [engraving, setEngraving] = useState(false);
   const [renderError, setRenderError] = useState<string | null>(null);
-  const [showQaPanel, setShowQaPanel] = useState(false);
-  const [expandedOverlays, setExpandedOverlays] = useState<Record<string, boolean>>({});
 
-  // Respect settings defaultZoom updates cleanly
-  useEffect(() => {
-    setZoom(defaultZoom);
-  }, [defaultZoom]);
+  const rebuildDomLookup = (el: HTMLDivElement) => {
+    const map = new Map<number, Element>();
+    el.querySelectorAll("[data-mnh]").forEach((node) => {
+      const id = Number(node.getAttribute("data-mnh"));
+      if (Number.isFinite(id)) map.set(id, node);
+    });
+    noteElMapRef.current = map;
+    litIdsRef.current.clear();
+    remeasureNoteheadCoords(notesIndexRef.current, el, map);
+  };
 
-  // Effect 1: Dynamically import OSMD and parse XML ONLY when musicXml changes
+  // Effect 1: Load MusicXML into OSMD (with instant cache hit on tab switch)
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || !musicXml) return;
+    if (!el) return;
+    if (!musicXml) {
+      el.innerHTML = "";
+      notesIndexRef.current = [];
+      noteElMapRef.current.clear();
+      litIdsRef.current.clear();
+      if (fxCanvasRef.current) fxCanvasRef.current.style.opacity = "0";
+      osmdRef.current = null;
+      osmdHostRef.current = null;
+      loadedXmlRef.current = null;
+      setEngraving(false);
+      return;
+    }
 
     let cancelled = false;
     setRenderError(null);
+    lastAutoScrollYRef.current = null;
 
-    const loadAndRender = async () => {
-      try {
-        const { OpenSheetMusicDisplay } = await import("opensheetmusicdisplay");
+    const width = el.clientWidth || 1000;
+    const cacheKey = makeCacheKey(edition.id, musicXml.length, zoomRef.current, width);
+    const cached = scoreRenderCache.get(cacheKey);
+    if (cached) {
+      el.innerHTML = cached.html;
+      notesIndexRef.current = cached.notes;
+      rebuildDomLookup(el);
+      osmdRef.current = null;
+      osmdHostRef.current = null;
+      loadedXmlRef.current = musicXml;
+      setEngraving(false);
+      setRenderRev((v) => v + 1);
+      return;
+    }
+
+    setEngraving(true);
+    let timerId: number | null = null;
+    const rafId = window.requestAnimationFrame(() => {
+      timerId = window.setTimeout(async () => {
         if (cancelled) return;
-        if (!osmdRef.current) {
+        try {
+          const { OpenSheetMusicDisplay } = await import("opensheetmusicdisplay");
+          if (cancelled) return;
+          if (!osmdRef.current || osmdHostRef.current !== el) {
+            el.innerHTML = "";
+            osmdRef.current = new OpenSheetMusicDisplay(el, {
+              autoResize: false,
+              backend: "svg",
+              drawTitle: false,
+              drawSubtitle: false,
+              drawComposer: false,
+              drawCredits: false,
+              drawPartNames: false,
+              drawingParameters: "compacttight",
+            });
+            const rules = osmdRef.current.EngravingRules;
+            rules.PageTopMargin = 4.6;
+            rules.PageBottomMargin = 2.8;
+            rules.PageLeftMargin = 2.0;
+            rules.PageRightMargin = 2.0;
+            rules.StaffDistance = 5.6;
+            rules.BetweenStaffDistance = 4.8;
+            rules.MinimumDistanceBetweenSystems = 7.2;
+            rules.SystemLeftMargin = 0;
+            rules.RenderPartNames = false;
+            rules.RenderPartAbbreviations = false;
+            rules.VoiceSpacingMultiplierVexflow = 0.72;
+            rules.VoiceSpacingAddendVexflow = 1.6;
+            osmdHostRef.current = el;
+          }
+          await osmdRef.current.load(sanitizeMusicXmlForDisplay(musicXml));
+          if (cancelled) return;
+          loadedXmlRef.current = musicXml;
+          osmdRef.current.zoom = zoomRef.current;
+          osmdRef.current.render();
+
+          const notes = indexEngravedNoteheads(osmdRef.current, el);
+          notesIndexRef.current = notes;
+          rebuildDomLookup(el);
+
+          const finalW = el.clientWidth || width;
+          putScoreCache(
+            makeCacheKey(edition.id, musicXml.length, zoomRef.current, finalW),
+            { html: el.innerHTML, notes }
+          );
+          setRenderRev((v) => v + 1);
+        } catch (err) {
+          if (!cancelled) {
+            setRenderError(
+              err instanceof Error ? err.message : "Unable to engrave MusicXML score."
+            );
+          }
+        } finally {
+          if (!cancelled) setEngraving(false);
+        }
+      }, 24);
+    });
+
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [edition.id, musicXml]);
+
+  // Effect 2: Re-render on zoom change or fullscreen toggle (checking cache first)
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !musicXml || !loadedXmlRef.current) return;
+
+    const width = el.clientWidth || 1000;
+    const cacheKey = makeCacheKey(edition.id, musicXml.length, zoom, width);
+    const cached = scoreRenderCache.get(cacheKey);
+    if (cached) {
+      el.innerHTML = cached.html;
+      notesIndexRef.current = cached.notes;
+      rebuildDomLookup(el);
+      setRenderRev((v) => v + 1);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      if (cancelled) return;
+      try {
+        if (!osmdRef.current || osmdHostRef.current !== el) {
+          const { OpenSheetMusicDisplay } = await import("opensheetmusicdisplay");
+          if (cancelled) return;
           el.innerHTML = "";
           osmdRef.current = new OpenSheetMusicDisplay(el, {
-            autoResize: true,
+            autoResize: false,
             backend: "svg",
             drawTitle: false,
             drawSubtitle: false,
@@ -98,41 +242,270 @@ export function ScoreViewer({
             drawPartNames: false,
             drawingParameters: "compacttight",
           });
+          const rules = osmdRef.current.EngravingRules;
+          rules.PageTopMargin = 4.6;
+          rules.PageBottomMargin = 2.8;
+          rules.PageLeftMargin = 2.0;
+          rules.PageRightMargin = 2.0;
+          rules.StaffDistance = 5.6;
+          rules.BetweenStaffDistance = 4.8;
+          rules.MinimumDistanceBetweenSystems = 7.2;
+          rules.SystemLeftMargin = 0;
+          rules.RenderPartNames = false;
+          rules.RenderPartAbbreviations = false;
+          rules.VoiceSpacingMultiplierVexflow = 0.72;
+          rules.VoiceSpacingAddendVexflow = 1.6;
+          osmdHostRef.current = el;
+          await osmdRef.current.load(sanitizeMusicXmlForDisplay(musicXml));
+          if (cancelled) return;
         }
-        await osmdRef.current.load(musicXml);
-        if (cancelled) return;
-        loadedXmlRef.current = musicXml;
         osmdRef.current.zoom = zoom;
         osmdRef.current.render();
-      } catch (err) {
-        if (!cancelled) {
-          setRenderError(
-            err instanceof Error ? err.message : "Unable to engrave MusicXML score."
-          );
-        }
+        const notes = indexEngravedNoteheads(osmdRef.current, el);
+        notesIndexRef.current = notes;
+        rebuildDomLookup(el);
+        putScoreCache(
+          makeCacheKey(edition.id, musicXml.length, zoom, el.clientWidth || width),
+          { html: el.innerHTML, notes }
+        );
+        setRenderRev((v) => v + 1);
+      } catch {
+        // ignore transient resize error
       }
-    };
-
-    void loadAndRender();
-
+    }, fullscreen ? 40 : 16);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [musicXml]);
+  }, [edition.id, musicXml, zoom, fullscreen]);
 
-  // Effect 2: Instant re-render on zoom change without re-parsing MusicXML
+  // Effect 3: Instant DOM coordinate sync + debounced OSMD reflow on any screen resize
   useEffect(() => {
-    const osmd = osmdRef.current;
-    if (!osmd || !loadedXmlRef.current) return;
-    try {
-      osmd.zoom = zoom;
-      osmd.render();
-    } catch {
-      // ignore transient resize error
-    }
-  }, [zoom]);
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let lastWidth = el.clientWidth;
+    let lastEngravedWidth = el.clientWidth;
+    let lastHeight = el.scrollHeight;
+    let debounceTimer: number | null = null;
+    let cancelled = false;
 
-  // Cleanup OSMD on unmount
+    const ro = new ResizeObserver((entries) => {
+      const nextWidth = Math.round(entries[0]?.contentRect.width ?? el.clientWidth);
+      const nextHeight = el.scrollHeight;
+      if (!nextWidth) return;
+
+      // Immediately re-measure live SVG notehead coordinates on ANY width/height shift
+      // (keeps canvas glow & firefly pixel-locked even while CSS scales SVG during live dragging!)
+      if (Math.abs(nextWidth - lastWidth) >= 2 || Math.abs(nextHeight - lastHeight) >= 2) {
+        lastWidth = nextWidth;
+        lastHeight = nextHeight;
+        if (remeasureNoteheadCoords(notesIndexRef.current, el, noteElMapRef.current)) {
+          setRenderRev((v) => v + 1);
+        }
+      }
+
+      if (Math.abs(nextWidth - lastEngravedWidth) < 28) return;
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(async () => {
+        if (cancelled) return;
+        const xml = loadedXmlRef.current;
+        if (!xml) return;
+        lastEngravedWidth = el.clientWidth || nextWidth;
+        try {
+          if (!osmdRef.current || osmdHostRef.current !== el) {
+            const { OpenSheetMusicDisplay } = await import("opensheetmusicdisplay");
+            if (cancelled) return;
+            el.innerHTML = "";
+            osmdRef.current = new OpenSheetMusicDisplay(el, {
+              autoResize: false,
+              backend: "svg",
+              drawTitle: false,
+              drawSubtitle: false,
+              drawComposer: false,
+              drawCredits: false,
+              drawPartNames: false,
+              drawingParameters: "compacttight",
+            });
+            const rules = osmdRef.current.EngravingRules;
+            rules.PageTopMargin = 4.6;
+            rules.PageBottomMargin = 2.8;
+            rules.PageLeftMargin = 2.0;
+            rules.PageRightMargin = 2.0;
+            rules.StaffDistance = 5.6;
+            rules.BetweenStaffDistance = 4.8;
+            rules.MinimumDistanceBetweenSystems = 7.2;
+            rules.SystemLeftMargin = 0;
+            rules.RenderPartNames = false;
+            rules.RenderPartAbbreviations = false;
+            rules.VoiceSpacingMultiplierVexflow = 0.72;
+            rules.VoiceSpacingAddendVexflow = 1.6;
+            osmdHostRef.current = el;
+            await osmdRef.current.load(sanitizeMusicXmlForDisplay(xml));
+            if (cancelled) return;
+          }
+          osmdRef.current.zoom = zoomRef.current;
+          osmdRef.current.render();
+          const notes = indexEngravedNoteheads(osmdRef.current, el);
+          notesIndexRef.current = notes;
+          rebuildDomLookup(el);
+          putScoreCache(
+            makeCacheKey(editionIdRef.current, xml.length, zoomRef.current, lastEngravedWidth),
+            { html: el.innerHTML, notes }
+          );
+          setRenderRev((v) => v + 1);
+        } catch {
+          // ignore transient resize error
+        }
+      }, 180);
+    });
+    ro.observe(el);
+    return () => {
+      cancelled = true;
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      ro.disconnect();
+    };
+  }, []);
+
+  const { timedNotes, handArcs } = useMemo(
+    () => buildTimedNoteheads(notesIndexRef.current, measureTimings),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [measureTimings, renderRev]
+  );
+
+  const scrollPlayheadIntoView = useCallback(
+    (targetY: number, force = false) => {
+      const host = containerRef.current;
+      if (!host) return;
+      if (fullscreen && stageWrapRef.current) {
+        const scroller = stageWrapRef.current;
+        const scrollerRect = scroller.getBoundingClientRect();
+        const hostRect = host.getBoundingClientRect();
+        const relY = hostRect.top - scrollerRect.top + targetY;
+        const vh = scroller.clientHeight;
+        if (force || relY < 110 || relY > vh - 110) {
+          scroller.scrollTo({
+            top: Math.max(0, scroller.scrollTop + relY - vh * 0.42),
+            behavior: "smooth",
+          });
+        }
+        return;
+      }
+      const hostRect = host.getBoundingClientRect();
+      const absY = hostRect.top + targetY;
+      const vh = window.innerHeight;
+      if (force || absY < 140 || absY > vh - 110) {
+        window.scrollTo({
+          top: Math.max(0, window.scrollY + absY - vh * 0.42),
+          behavior: "smooth",
+        });
+      }
+    },
+    [fullscreen]
+  );
+
+  // Manual-scroll yield: the instant the user wheels, swipes, or keys to scroll during playback,
+  // release auto-follow so they can inspect any page freely without the scroll fighting them.
+  useEffect(() => {
+    if (!isPlaying) return;
+    const yieldAutoFollow = () => {
+      setAutoFollow((prev) => (prev ? false : prev));
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === "PageDown" ||
+        e.key === "PageUp" ||
+        e.key === "ArrowDown" ||
+        e.key === "ArrowUp" ||
+        e.key === "Home" ||
+        e.key === "End"
+      ) {
+        yieldAutoFollow();
+      }
+    };
+    const scroller = stageWrapRef.current;
+    window.addEventListener("wheel", yieldAutoFollow, { passive: true });
+    window.addEventListener("touchmove", yieldAutoFollow, { passive: true });
+    window.addEventListener("keydown", onKeyDown, { passive: true });
+    scroller?.addEventListener("wheel", yieldAutoFollow, { passive: true });
+    scroller?.addEventListener("touchmove", yieldAutoFollow, { passive: true });
+    return () => {
+      window.removeEventListener("wheel", yieldAutoFollow);
+      window.removeEventListener("touchmove", yieldAutoFollow);
+      window.removeEventListener("keydown", onKeyDown);
+      scroller?.removeEventListener("wheel", yieldAutoFollow);
+      scroller?.removeEventListener("touchmove", yieldAutoFollow);
+    };
+  }, [isPlaying]);
+
+  // Re-engage auto-follow cleanly on new playback start, manual seek jump, or sheet switch
+  useEffect(() => {
+    setAutoFollow(true);
+    lastAutoScrollYRef.current = null;
+  }, [edition.id]);
+
+  useEffect(() => {
+    const startedNow = isPlaying && !prevIsPlayingRef.current;
+    const jumped = Math.abs(playTime - prevPlayTimeRef.current) > 0.65;
+    prevIsPlayingRef.current = isPlaying;
+    prevPlayTimeRef.current = playTime;
+    if (startedNow || jumped) {
+      setAutoFollow(true);
+      lastAutoScrollYRef.current = null;
+    }
+  }, [isPlaying, playTime]);
+
+  const currentMeasureNum = useMemo<number | null>(() => {
+    if (!measureTimings?.length) return null;
+    const hit = measureTimings.find(
+      (m) => playTime >= m.startSec - 0.05 && playTime < m.endSec
+    );
+    return hit?.measure ?? null;
+  }, [measureTimings, playTime]);
+
+  // Effect 4: 60fps Firefly & Embers animation + respectful Auto-Follow scrolling
+  useEffect(() => {
+    const canvas = fxCanvasRef.current;
+    const host = containerRef.current;
+    if (!canvas || !host) return;
+
+    const { nextLit, activeY } = renderScoreFxFrame({
+      canvas,
+      host,
+      elMap: noteElMapRef.current,
+      prevLit: litIdsRef.current,
+      timedNotes,
+      handArcs,
+      playTime,
+      isPlaying,
+    });
+    litIdsRef.current = nextLit;
+    if (activeY !== null) {
+      latestActiveYRef.current = activeY;
+    }
+
+    if (isPlaying && activeY !== null) {
+      if (autoFollow) {
+        // Bucket by ~160px (full grand-staff system height) so RH/LH hand alternation never jitters scroll
+        const systemBucket = Math.round(activeY / 160) * 160;
+        if (lastAutoScrollYRef.current !== systemBucket) {
+          lastAutoScrollYRef.current = systemBucket;
+          scrollPlayheadIntoView(activeY, false);
+        }
+      } else {
+        const hostRect = host.getBoundingClientRect();
+        const refTop = fullscreen && stageWrapRef.current
+          ? stageWrapRef.current.getBoundingClientRect().top
+          : 0;
+        const relY = hostRect.top - refTop + activeY;
+        const vh = fullscreen && stageWrapRef.current
+          ? stageWrapRef.current.clientHeight
+          : window.innerHeight;
+        const nextDir: "up" | "down" = relY < vh * 0.5 ? "up" : "down";
+        setFollowDirection((prev) => (prev === nextDir ? prev : nextDir));
+      }
+    }
+  }, [playTime, isPlaying, timedNotes, handArcs, autoFollow, fullscreen, scrollPlayheadIntoView]);
+
   useEffect(() => {
     return () => {
       try {
@@ -141,401 +514,120 @@ export function ScoreViewer({
         // ignore
       }
       osmdRef.current = null;
+      osmdHostRef.current = null;
       loadedXmlRef.current = null;
     };
   }, []);
 
-  const adjustZoom = (delta: number) => {
-    setZoom((prev) => Math.max(0.55, Math.min(1.5, Math.round((prev + delta) * 100) / 100)));
+  const handleCanvasClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!onSeekTime || !timedNotes.length) return;
+    const target = e.target as Element | null;
+    const noteNode = target?.closest?.("[data-mnh]");
+    if (!noteNode) return;
+    const id = Number(noteNode.getAttribute("data-mnh"));
+    const timed = timedNotes.find((n) => n.id === id);
+    if (!timed) return;
+    setAutoFollow(true);
+    lastAutoScrollYRef.current = null;
+    onSeekTime(timed.startSec);
   };
 
+  const handleResumeFollow = () => {
+    setAutoFollow(true);
+    lastAutoScrollYRef.current = null;
+    if (latestActiveYRef.current !== null) {
+      scrollPlayheadIntoView(latestActiveYRef.current, true);
+    }
+  };
+
+  const showSpinner = loadingXml || engraving;
+
   return (
-    <section className="score-sheet-frame" aria-label="Sheet Music Engraving">
-      <div className="score-toolbar">
-        <div className="score-toolbar-group">
-          <button
-            type="button"
-            className={`toggle-chip ${showHeatmap ? "active" : ""}`}
-            onClick={onToggleHeatmap}
-          >
-            <Layers size={13} />
-            Measure Heatmap
-          </button>
-
-          <button
-            type="button"
-            className={`toggle-chip ${showQaPanel ? "active" : ""}`}
-            onClick={() => setShowQaPanel((v) => !v)}
-          >
-            {edition.qaIssues.length > 0 ? (
-              <AlertTriangle size={13} />
-            ) : (
-              <CheckCircle2 size={13} />
-            )}
-            Score QA {Math.round(edition.qaScore)}
-          </button>
-
-          {onAutoAnnotate && (() => {
-            const hasAiPedalOverlay = edition.overlays.some(
-              (ov) => ov.layerType === "ai_pedal" && ov.items.length > 0
-            );
-            const needsExpressivePass =
-              !hasAiPedalOverlay && (!edition.hasPedalMarkings || !edition.hasDynamics);
-            return (
-              <button
-                type="button"
-                className={`toggle-chip ${needsExpressivePass ? "accent-chip" : ""}`}
-                disabled={autoAnnotating}
-                onClick={onAutoAnnotate}
-                title="Analyze harmony and texture to propose syncopated pedal, dynamics, rubato, and fingering overlays"
-              >
-                {autoAnnotating ? (
-                  <Loader2 size={13} className="spin" />
-                ) : (
-                  <Sparkles size={13} />
-                )}
-                {!edition.hasPedalMarkings && !hasAiPedalOverlay
-                  ? "Add Pedal & Phrasing"
-                  : "Auto-Annotate"}
-              </button>
-            );
-          })()}
-
-          {edition.overlays.map((ov) => (
-            <button
-              key={ov.id}
-              type="button"
-              className={`toggle-chip ${ov.visible ? "active" : ""}`}
-              onClick={() => onToggleOverlay?.(ov.id, !ov.visible)}
-            >
-              <Layers size={13} />
-              {ov.name}
-            </button>
-          ))}
-        </div>
-
-        <div className="score-toolbar-group">
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => adjustZoom(-0.1)}
-            aria-label="Zoom out score"
-          >
-            <ZoomOut size={14} />
-          </button>
-          <span className="mono" style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-            {Math.round(zoom * 100)}%
-          </span>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => adjustZoom(0.1)}
-            aria-label="Zoom in score"
-          >
-            <ZoomIn size={14} />
-          </button>
-        </div>
-      </div>
-
-      {showQaPanel && (
-        <div
-          style={{
-            padding: "10px 16px",
-            borderBottom: "1px solid var(--border-hairline)",
-            background: "var(--bg-canvas)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 6,
-          }}
-        >
-          <div style={{ fontSize: 12, fontWeight: 600 }}>
-            Static Music-Theory QA ({edition.qaIssues.length} notes)
-          </div>
-          {edition.qaIssues.length === 0 ? (
-            <div style={{ fontSize: 12, color: "var(--tone-good)" }}>
-              Clean engraving: measure durations, piano range, dynamics, and pedal markings verified.
+    <section
+      className={`score-sheet-frame ${fullscreen ? "fullscreen" : ""}`}
+      aria-label="Sheet Music Engraving"
+    >
+      {fullscreen && (
+        <div className="score-fullscreen-header">
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontFamily: '"Baskerville", "Times New Roman", Georgia, serif', fontSize: 19, fontWeight: 600, lineHeight: 1.2 }}>
+              {workTitle || edition.label}
             </div>
-          ) : (
-            edition.qaIssues.map((iss) => (
-              <div
-                key={iss.id}
-                style={{ fontSize: 12, color: "var(--ink-secondary)", display: "flex", gap: 8 }}
-              >
-                <span className="mono" style={{ fontWeight: 600 }}>
-                  m.{iss.measure}
-                </span>
-                <span>
-                  {iss.message}
-                  {iss.suggestion ? ` — ${iss.suggestion}` : ""}
-                </span>
-              </div>
-            ))
+            <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
+              {composer ? `${composer} · ` : ""}{edition.keySignature} · {edition.timeSignature} · {edition.measureCount} bars
+            </div>
+          </div>
+          {onToggleFullscreen && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={onToggleFullscreen}
+              title="Exit Full Screen (Esc or F)"
+            >
+              <Minimize2 size={14} />
+              Exit Full Screen
+            </button>
           )}
         </div>
       )}
 
-      {loadingXml ? (
-        <div className="empty-state">Engraving vector sheet music...</div>
-      ) : renderError ? (
-        <div className="empty-state" style={{ color: "var(--tone-bad)" }}>
-          {renderError}
-        </div>
-      ) : (
-        <div ref={containerRef} className="osmd-canvas" />
-      )}
+      {topBar}
 
-      {edition.overlays.some((ov) => ov.visible && ov.items.length > 0) && (
-        <div className="overlay-strip" aria-label="Active Sheet Overlays">
-          {edition.overlays
-            .filter((ov) => ov.visible && ov.items.length > 0)
-            .map((ov) => {
-              const isExpanded = expandedOverlays[ov.id] ?? false;
-              const acceptedCount = ov.items.filter((it) => it.status === "accepted").length;
-              const proposedCount = ov.items.filter(
-                (it) => (it.status ?? "proposed") === "proposed"
-              ).length;
-              return (
-                <div key={ov.id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      flexWrap: "wrap",
-                      gap: 8,
-                    }}
-                  >
-                    <span className="section-label">
-                      {ov.name} ({ov.items.length}) · {acceptedCount} accepted
-                      {proposedCount > 0 ? ` · ${proposedCount} proposed` : ""}
+      <div ref={stageWrapRef} className={`osmd-stage-wrap ${fullscreen ? "fullscreen-scroll" : ""}`}>
+        {workTitle && !renderError && (
+          <header className="sheet-paper-title-block" aria-label="Sheet Music Title">
+            <h3 className="sheet-paper-title">{workTitle}</h3>
+            {composer && (
+              <div className="sheet-paper-meta-row" style={{ justifyContent: "flex-end" }}>
+                <div className="sheet-paper-credits">
+                  {composer.split(" · ").map((line, i) => (
+                    <span
+                      key={i}
+                      className={i === 0 ? "sheet-paper-composer" : "sheet-paper-arranger"}
+                    >
+                      {line}
                     </span>
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      {proposedCount > 0 && onAcceptAllOverlayItems && (
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => onAcceptAllOverlayItems(ov.id)}
-                        >
-                          Accept All ({proposedCount})
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() =>
-                          setExpandedOverlays((prev) => ({ ...prev, [ov.id]: !isExpanded }))
-                        }
-                      >
-                        {isExpanded ? "Hide items" : `Review items (${ov.items.length})`}
-                      </button>
-                    </div>
-                  </div>
-                  {isExpanded && (
-                    <div className="overlay-pill-row">
-                      {ov.items.map((item) => {
-                        const bar = measureBreakdown.find((mb) => mb.measure === item.measure);
-                        const previewBar = previewTimings.find((pt) => pt.measure === item.measure);
-                        return (
-                          <div
-                            key={item.id}
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              flexWrap: "wrap",
-                              maxWidth: "100%",
-                              gap: 6,
-                              padding: "4px 8px",
-                              borderRadius: 6,
-                              border: "1px solid var(--border-hairline)",
-                              background:
-                                item.status === "accepted"
-                                  ? "var(--tone-good-bg)"
-                                  : item.status === "rejected"
-                                  ? "var(--bg-subtle)"
-                                  : "var(--bg-surface)",
-                              opacity: item.status === "rejected" ? 0.55 : 1,
-                              fontSize: 12,
-                            }}
-                          >
-                            <button
-                              type="button"
-                              style={{
-                                border: "none",
-                                background: "transparent",
-                                padding: 0,
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 5,
-                                maxWidth: "100%",
-                                textAlign: "left",
-                              }}
-                              onClick={() => {
-                                if (bar) {
-                                  onSelectMeasure(item.measure, bar.startSec);
-                                } else if (previewBar && onSeekPreviewMeasure) {
-                                  onSeekPreviewMeasure(item.measure, previewBar.startSec);
-                                } else {
-                                  onSelectMeasure(item.measure);
-                                }
-                              }}
-                              title={item.detail || item.label}
-                            >
-                              <span className="mono" style={{ fontWeight: 600 }}>
-                                m.{item.measure}
-                              </span>
-                              <span>{item.label}</span>
-                            </button>
-                            {item.status === "proposed" && onOverlayItemStatus && (
-                              <>
-                                <button
-                                  type="button"
-                                  className="btn btn-sm"
-                                  style={{ padding: "2px 6px", fontSize: 11 }}
-                                  onClick={() => onOverlayItemStatus(ov.id, item.id, "accepted")}
-                                >
-                                  Accept
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost btn-sm"
-                                  style={{ padding: "2px 6px", fontSize: 11 }}
-                                  onClick={() => onOverlayItemStatus(ov.id, item.id, "rejected")}
-                                >
-                                  Ignore
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
+                  ))}
                 </div>
-              );
-            })}
-        </div>
-      )}
-
-      {/* Live Score Harmony & Playhead Strip (always available for Preview Play & measure jumping) */}
-      {previewTimings.length > 0 && (
-        <div className="preview-timeline-strip">
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-            }}
-          >
-            <span className="section-label">
-              Score Map · Harmony &amp; Pedal Playhead (click bar to preview)
-            </span>
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              {selectedMeasure !== null && onAskAiMeasure && (
-                <button
-                  type="button"
-                  className="toggle-chip"
-                  onClick={() => onAskAiMeasure(selectedMeasure)}
-                  title={`Ask Musix AI about measure ${selectedMeasure}`}
-                >
-                  <Sparkles size={12} />
-                  Ask AI · m.{selectedMeasure}
-                </button>
-              )}
-              {playingMeasure !== null && (
-                <span className="badge mono" style={{ background: "var(--accent-brass-soft)", color: "var(--accent-brass)" }}>
-                  Playing m.{playingMeasure}
-                </span>
-              )}
-            </div>
-          </div>
-          <div className="preview-bar-grid">
-            {previewTimings.map((mt) => {
-              const isPlayingHere = playingMeasure === mt.measure;
-              const isSelected = selectedMeasure === mt.measure;
-              return (
-                <button
-                  key={mt.measure}
-                  type="button"
-                  className={`preview-bar-cell ${isPlayingHere ? "playing" : ""} ${
-                    isSelected ? "selected" : ""
-                  }`}
-                  onClick={() => {
-                    if (onSeekPreviewMeasure) {
-                      onSeekPreviewMeasure(mt.measure, mt.startSec);
-                    } else {
-                      onSelectMeasure(mt.measure, mt.startSec);
-                    }
-                  }}
-                  title={`m.${mt.measure} · ${mt.harmonyLabel || "—"} · ${
-                    mt.expectedDynamic || "mf"
-                  }${mt.pedalActive ? " · Ped. active" : " · Dry"}`}
-                >
-                  <span className="preview-bar-top">
-                    <span className="mono">m.{mt.measure}</span>
-                    {mt.pedalActive && <span className="pedal-pill-mini">Ped.</span>}
-                  </span>
-                  <span className="preview-bar-chord">{mt.harmonyLabel || "—"}</span>
-                  <span className="preview-bar-dyn mono">{mt.expectedDynamic || "mf"}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {showHeatmap && measureBreakdown.length > 0 && (
-        <div className="heatmap-strip">
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-            }}
-          >
-            <span className="section-label">Bar-by-Bar Performance Map (click to seek take)</span>
-            {selectedMeasure !== null && (
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => onSelectMeasure(selectedMeasure)}
-              >
-                Clear m.{selectedMeasure} filter
-              </button>
+              </div>
             )}
-          </div>
-          <div className="heatmap-grid">
-            {measureBreakdown.map((m) => {
-              const tone = scoreTone(m.overallScore);
-              const isSelected = selectedMeasure === m.measure;
-              const isPlayingHere = playingMeasure === m.measure;
-              return (
-                <button
-                  key={m.measure}
-                  type="button"
-                  className={`measure-cell tone-${tone} ${isSelected ? "selected" : ""} ${
-                    isPlayingHere ? "playing" : ""
-                  }`}
-                  onClick={() => onSelectMeasure(m.measure, m.startSec)}
-                  title={`Measure ${m.measure}: ${m.overallScore}/100 · ${m.measuredBpm} BPM${
-                    m.pedalBlurDetected ? " · Pedal blur detected" : ""
-                  }`}
-                >
-                  <span className="measure-cell-num">m.{m.measure}</span>
-                  <span className="measure-cell-score">{Math.round(m.overallScore)}</span>
-                  <span className="measure-cell-meta">
-                    {m.pedalBlurDetected
-                      ? "Blur"
-                      : m.expectedDynamic
-                      ? m.expectedDynamic
-                      : `${Math.round(m.measuredBpm)} bpm`}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+          </header>
+        )}
+        <div
+          className="osmd-canvas-stage"
+          style={{ display: renderError ? "none" : "block" }}
+          onClick={handleCanvasClick}
+        >
+          <div
+            ref={containerRef}
+            className="osmd-canvas"
+            style={{ opacity: showSpinner ? 0.35 : 1 }}
+          />
+          <canvas ref={fxCanvasRef} className="score-fx-canvas" aria-hidden="true" />
         </div>
+        {showSpinner && (
+          <div className="osmd-overlay-state">
+            <Loader2 size={16} className="spin" />
+            <span>Engraving sheet music...</span>
+          </div>
+        )}
+        {!showSpinner && renderError && (
+          <div className="empty-state" style={{ color: "var(--tone-bad)" }}>
+            {renderError}
+          </div>
+        )}
+      </div>
+
+      {isPlaying && !autoFollow && (
+        <button
+          type="button"
+          className="score-follow-pill"
+          onClick={handleResumeFollow}
+          title="Jump back to the playing measure and resume auto-scroll"
+        >
+          {followDirection === "up" ? <ArrowUp size={13} /> : <ArrowDown size={13} />}
+          <span>{currentMeasureNum ? `Follow m.${currentMeasureNum}` : "Follow playhead"}</span>
+        </button>
       )}
     </section>
   );

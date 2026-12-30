@@ -496,11 +496,15 @@ def grade_performance(
                     actual="Dry",
                 )
 
+    # Scale per-event pedal penalty proportionally for concert-length pieces (>8 bars)
+    # so 8-bar grading is unchanged while 24–64-bar pieces don't collapse to 0 on a few slips.
+    evaluated_bars = max(8, m_end - m_start + 1)
+    length_scale = min(1.0, (8.0 / float(evaluated_bars)) ** 0.65)
     pedal_score = _clamp(
         92.0
         + min(8.0, syncopated_clean_events * 2.5)
-        - blur_events * 14.0 * strict_mult
-        - dry_gap_events * 14.0 * strict_mult
+        - blur_events * 14.0 * length_scale * strict_mult
+        - dry_gap_events * 14.0 * length_scale * strict_mult
     )
 
     # ------------------------------------------------------------------
@@ -722,21 +726,25 @@ def _build_deterministic_coach(
         f"especially around m.{weak_start}–{weak_end}."
     )
 
+    how_map = {
+        "pitch": "Practice hands separately at 70% tempo, pausing before the target chord to locate fingerings.",
+        "rhythm": "Loop the passage with a subdivided metronome before reintroducing natural rubato.",
+        "dynamics": "Exaggerate soft passages (p/pp) using lighter arm weight so forte climaxes open up cleanly.",
+        "pedal": "Use syncopated pedaling: depress the new harmony first, lift cleanly, then re-depress immediately.",
+        "articulation": "Practice the phrase completely dry (no pedal) so finger release defines staccato vs. legato.",
+        "voicing": "Ghost the accompaniment silently on the key surface while projecting the top melody voice.",
+    }
+
     priority_fixes = []
     seen_cats: set[str] = set()
-    for iss in issues:
+    used_indices: set[int] = set()
+    # Pass 1: prioritize one high-impact issue per distinct musical category
+    for idx, iss in enumerate(issues):
         cat = iss["category"]
-        if cat in seen_cats and len(priority_fixes) >= 3:
+        if cat in seen_cats:
             continue
         seen_cats.add(cat)
-        how_map = {
-            "pitch": "Practice hands separately at 70% tempo, pausing before the target chord to locate fingerings.",
-            "rhythm": "Loop the passage with a subdivided metronome before reintroducing natural rubato.",
-            "dynamics": "Exaggerate soft passages (p/pp) using lighter arm weight so forte climaxes open up cleanly.",
-            "pedal": "Use syncopated pedaling: depress the new harmony first, lift cleanly, then re-depress immediately.",
-            "articulation": "Practice the phrase completely dry (no pedal) so finger release defines staccato vs. legato.",
-            "voicing": "Ghost the accompaniment silently on the key surface while projecting the top melody voice.",
-        }
+        used_indices.add(idx)
         priority_fixes.append(
             {
                 "measureRange": f"m.{iss['measure']}",
@@ -747,6 +755,22 @@ def _build_deterministic_coach(
         )
         if len(priority_fixes) >= 3:
             break
+    # Pass 2: if fewer than 3 categories exist, fill remaining slots with additional issues
+    if len(priority_fixes) < 3:
+        for idx, iss in enumerate(issues):
+            if idx in used_indices:
+                continue
+            cat = iss["category"]
+            priority_fixes.append(
+                {
+                    "measureRange": f"m.{iss['measure']}",
+                    "category": cat,
+                    "issue": iss["detail"],
+                    "howToPractice": how_map.get(cat, "Isolate slowly for three clean repetitions."),
+                }
+            )
+            if len(priority_fixes) >= 3:
+                break
 
     drill_bpm = max(48, int(round(median_bpm * 0.72)))
     drills = [

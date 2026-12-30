@@ -6,6 +6,20 @@ import {
   type WorkWithEditions,
 } from "@musix/music-core";
 
+async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(input, init);
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (/failed to fetch|load failed|networkerror|network request failed/i.test(rawMsg)) {
+      throw new Error(
+        "Cannot reach the Musix API server (127.0.0.1:8000). Check that the backend is running and click Retry."
+      );
+    }
+    throw err;
+  }
+}
+
 async function parseJsonOrThrow<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
@@ -29,7 +43,7 @@ export interface StorageInfo {
 
 export async function fetchSettings(): Promise<{ settings: AppSettings; storageInfo: StorageInfo }> {
   const data = await parseJsonOrThrow<{ settings: unknown; storageInfo: StorageInfo }>(
-    await fetch("/api/settings")
+    await apiFetch("/api/settings")
   );
   return {
     settings: sanitizeAppSettings(data.settings),
@@ -41,7 +55,7 @@ export async function saveSettings(
   settings: AppSettings
 ): Promise<{ settings: AppSettings; storageInfo: StorageInfo }> {
   const data = await parseJsonOrThrow<{ settings: unknown; storageInfo: StorageInfo }>(
-    await fetch("/api/settings", {
+    await apiFetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ settings }),
@@ -54,12 +68,105 @@ export async function saveSettings(
 }
 
 export async function fetchWorks(): Promise<WorkWithEditions[]> {
-  const data = await parseJsonOrThrow<{ works: WorkWithEditions[] }>(await fetch("/api/works"));
+  const data = await parseJsonOrThrow<{ works: WorkWithEditions[] }>(await apiFetch("/api/works"));
   return data.works;
 }
 
+export async function fetchTags(): Promise<import("@musix/music-core").SheetTag[]> {
+  const data = await parseJsonOrThrow<{ tags: import("@musix/music-core").SheetTag[] }>(
+    await apiFetch("/api/tags")
+  );
+  return data.tags;
+}
+
+export async function createTagApi(params: {
+  name: string;
+  hue?: number;
+}): Promise<{
+  tag: import("@musix/music-core").SheetTag;
+  tags: import("@musix/music-core").SheetTag[];
+}> {
+  return parseJsonOrThrow(
+    await apiFetch("/api/tags", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    })
+  );
+}
+
+export async function patchTagApi(
+  tagId: string,
+  params: { name?: string; hue?: number }
+): Promise<{
+  tag: import("@musix/music-core").SheetTag;
+  tags: import("@musix/music-core").SheetTag[];
+}> {
+  return parseJsonOrThrow(
+    await apiFetch(`/api/tags/${encodeURIComponent(tagId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    })
+  );
+}
+
+export async function deleteTagApi(
+  tagId: string
+): Promise<{ ok: boolean; tags: import("@musix/music-core").SheetTag[] }> {
+  return parseJsonOrThrow(
+    await apiFetch(`/api/tags/${encodeURIComponent(tagId)}`, { method: "DELETE" })
+  );
+}
+
+export async function patchWorkTags(
+  workId: string,
+  delta: { add?: string[]; remove?: string[] }
+): Promise<{
+  work: WorkWithEditions;
+  tags: import("@musix/music-core").SheetTag[];
+}> {
+  return parseJsonOrThrow(
+    await apiFetch(`/api/works/${encodeURIComponent(workId)}/tags`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(delta),
+    })
+  );
+}
+
+export async function autoTagWork(workId: string): Promise<{
+  work: WorkWithEditions;
+  addedTags: string[];
+  reason: string;
+  source: string;
+  tags: import("@musix/music-core").SheetTag[];
+}> {
+  return parseJsonOrThrow(
+    await apiFetch(`/api/works/${encodeURIComponent(workId)}/auto-tag`, {
+      method: "POST",
+    })
+  );
+}
+
+export async function autoTagUntaggedWorks(): Promise<{
+  taggedCount: number;
+  source: string;
+  works: WorkWithEditions[];
+  tags: import("@musix/music-core").SheetTag[];
+}> {
+  return parseJsonOrThrow(
+    await apiFetch("/api/tags/auto-tag-untagged", { method: "POST" })
+  );
+}
+
 export async function fetchEditionMusicXml(editionId: string): Promise<string> {
-  const res = await fetch(`/api/editions/${encodeURIComponent(editionId)}/musicxml`);
+  const url = `/api/editions/${encodeURIComponent(editionId)}/musicxml`;
+  let res = await apiFetch(url);
+  if (res.status >= 500) {
+    await new Promise((r) => setTimeout(r, 650));
+    res = await apiFetch(url);
+  }
   if (!res.ok) throw new Error(`Unable to load MusicXML (HTTP ${res.status})`);
   return await res.text();
 }
@@ -138,7 +245,7 @@ export async function runDemoPracticeTake(params: {
 export async function fetchPracticeSessions(editionId?: string): Promise<PracticeSessionSummary[]> {
   const qs = editionId ? `?editionId=${encodeURIComponent(editionId)}` : "";
   const data = await parseJsonOrThrow<{ sessions: PracticeSessionSummary[] }>(
-    await fetch(`/api/practice/sessions${qs}`)
+    await apiFetch(`/api/practice/sessions${qs}`)
   );
   return data.sessions;
 }
@@ -162,6 +269,12 @@ export async function patchOverlay(
   return data.overlay;
 }
 
+export async function deleteOverlay(overlayId: string): Promise<void> {
+  await parseJsonOrThrow<{ ok: boolean }>(
+    await fetch(`/api/overlays/${encodeURIComponent(overlayId)}`, { method: "DELETE" })
+  );
+}
+
 export async function deleteWork(workId: string): Promise<void> {
   await parseJsonOrThrow<{ ok: boolean }>(
     await fetch(`/api/works/${encodeURIComponent(workId)}`, { method: "DELETE" })
@@ -171,6 +284,19 @@ export async function deleteWork(workId: string): Promise<void> {
 export async function deletePracticeSession(sessionId: string): Promise<void> {
   await parseJsonOrThrow<{ ok: boolean }>(
     await fetch(`/api/practice/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" })
+  );
+}
+
+export async function patchPracticeSessionCoach(
+  sessionId: string,
+  coach: import("@musix/music-core").CoachFeedback
+): Promise<void> {
+  await parseJsonOrThrow<{ ok: boolean }>(
+    await fetch(`/api/practice/sessions/${encodeURIComponent(sessionId)}/coach`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ coach }),
+    })
   );
 }
 
@@ -246,7 +372,7 @@ export interface TrendsResponse {
 
 export async function fetchPracticeTrends(editionId?: string): Promise<TrendsResponse> {
   const qs = editionId ? `?editionId=${encodeURIComponent(editionId)}` : "";
-  return parseJsonOrThrow<TrendsResponse>(await fetch(`/api/practice/trends${qs}`));
+  return parseJsonOrThrow<TrendsResponse>(await apiFetch(`/api/practice/trends${qs}`));
 }
 
 export function getEditionReferenceAudioUrl(
@@ -398,6 +524,66 @@ export interface AudioDraftResponse {
   };
 }
 
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+  avatarUrl: string;
+  b2Connected: boolean;
+  b2Bucket: string;
+  createdAt: string;
+}
+
+export interface AuthStatus {
+  user: AuthUser | null;
+  googleOAuthConfigured: boolean;
+  redirectUri: string;
+}
+
+export async function fetchAuthMe(): Promise<AuthStatus> {
+  return parseJsonOrThrow<AuthStatus>(await fetch("/api/auth/me"));
+}
+
+export async function logoutAuth(): Promise<void> {
+  await parseJsonOrThrow<{ ok: boolean }>(
+    await fetch("/api/auth/logout", { method: "POST" })
+  );
+}
+
+export async function bindLocalSheetsToAccount(): Promise<{
+  ok: boolean;
+  boundWorks: number;
+  boundSessions: number;
+}> {
+  return parseJsonOrThrow(
+    await fetch("/api/auth/bind-local", { method: "POST" })
+  );
+}
+
+export async function draftSheetFromVideo(params: {
+  url: string;
+  title?: string;
+  composer?: string;
+  timeSignatureHint?: string;
+}): Promise<
+  AudioDraftResponse & {
+    sourceVideo: {
+      title: string;
+      channel: string;
+      platform: string;
+      durationSec: number;
+    };
+  }
+> {
+  return parseJsonOrThrow(
+    await fetch("/api/sheets/draft-from-video", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    })
+  );
+}
+
 export async function draftSheetFromAudio(params: {
   file?: File | null;
   title?: string;
@@ -435,6 +621,33 @@ export async function searchOpenCatalog(
   return data.items;
 }
 
+export interface CatalogPreviewResponse {
+  catalogId: string;
+  title: string;
+  composer: string;
+  keySignature: string;
+  timeSignature: string;
+  tempoBpm: number;
+  measureCount: number;
+  durationSec: number;
+  measureTimings: import("@musix/music-core").PreviewMeasureTiming[];
+  musicXml: string;
+  notes: Array<{ midi: number; onsetSec: number; offsetSec: number; velocity: number }>;
+  pedals: Array<{ onsetSec: number; offsetSec: number; depth: number }>;
+}
+
+const catalogPreviewCache = new Map<string, CatalogPreviewResponse>();
+
+export async function fetchCatalogPreview(catalogId: string): Promise<CatalogPreviewResponse> {
+  const cached = catalogPreviewCache.get(catalogId);
+  if (cached) return cached;
+  const res = await parseJsonOrThrow<CatalogPreviewResponse>(
+    await fetch(`/api/catalog/${encodeURIComponent(catalogId)}/preview`)
+  );
+  catalogPreviewCache.set(catalogId, res);
+  return res;
+}
+
 export async function importCatalogEntry(catalogId: string): Promise<{
   work: WorkWithEditions;
   edition: WorkWithEditions["editions"][number];
@@ -446,6 +659,25 @@ export async function importCatalogEntry(catalogId: string): Promise<{
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ catalogId }),
+    })
+  );
+}
+
+export async function importScoreFromUrl(params: {
+  url: string;
+  title?: string;
+  composer?: string;
+  genreProfile?: string;
+}): Promise<{
+  work: WorkWithEditions;
+  edition: WorkWithEditions["editions"][number];
+  quality: import("@musix/music-core").SheetQualityReport;
+}> {
+  return parseJsonOrThrow(
+    await fetch("/api/catalog/import-url", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
     })
   );
 }
@@ -469,6 +701,34 @@ export async function askMusicAssistant(payload: {
         measureEnd: payload.measureEnd ?? null,
         sessionId: payload.sessionId ?? null,
         includeQualityJudge: Boolean(payload.includeQualityJudge),
+      }),
+    })
+  );
+}
+
+export async function runMusicAgent(payload: {
+  question: string;
+  editionIds: string[];
+  measureStart?: number | null;
+  measureEnd?: number | null;
+  sessionId?: string | null;
+  includeQualityJudge?: boolean;
+  history?: import("@musix/music-core").AssistantChatTurn[];
+  useByok?: boolean;
+}): Promise<import("@musix/music-core").AssistantResponse> {
+  return parseJsonOrThrow(
+    await apiFetch("/api/ai/agent", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        question: payload.question,
+        editionIds: payload.editionIds,
+        measureStart: payload.measureStart ?? null,
+        measureEnd: payload.measureEnd ?? null,
+        sessionId: payload.sessionId ?? null,
+        includeQualityJudge: Boolean(payload.includeQualityJudge),
+        history: payload.history ?? [],
+        useByok: payload.useByok ?? true,
       }),
     })
   );
