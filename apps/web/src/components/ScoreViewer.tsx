@@ -3,6 +3,7 @@ import type { OpenSheetMusicDisplay as OSMDType } from "opensheetmusicdisplay";
 import { ArrowDown, ArrowUp, Loader2, Minimize2 } from "lucide-react";
 import type { EditionSummary, PreviewMeasureTiming } from "@musix/music-core";
 import { sanitizeMusicXmlForDisplay } from "../utils/sanitizeMusicXml";
+import { applyConcertEngravingRules, createConcertOsmdOptions } from "../utils/osmdEngraving";
 import {
   buildTimedNoteheads,
   indexEngravedNoteheads,
@@ -148,30 +149,8 @@ export function ScoreViewer({
           if (cancelled) return;
           if (!osmdRef.current || osmdHostRef.current !== el) {
             el.innerHTML = "";
-            osmdRef.current = new OpenSheetMusicDisplay(el, {
-              autoResize: false,
-              backend: "svg",
-              drawTitle: false,
-              drawSubtitle: false,
-              drawComposer: false,
-              drawCredits: false,
-              drawPartNames: false,
-              drawMeasureNumbersOnlyAtSystemStart: true,
-              drawingParameters: "compacttight",
-            });
-            const rules = osmdRef.current.EngravingRules;
-            rules.PageTopMargin = 4.6;
-            rules.PageBottomMargin = 2.8;
-            rules.PageLeftMargin = 2.0;
-            rules.PageRightMargin = 2.0;
-            rules.StaffDistance = 5.6;
-            rules.BetweenStaffDistance = 4.8;
-            rules.MinimumDistanceBetweenSystems = 7.2;
-            rules.SystemLeftMargin = 0;
-            rules.RenderPartNames = false;
-            rules.RenderPartAbbreviations = false;
-            rules.VoiceSpacingMultiplierVexflow = 0.72;
-            rules.VoiceSpacingAddendVexflow = 1.6;
+            osmdRef.current = new OpenSheetMusicDisplay(el, createConcertOsmdOptions("viewer"));
+            applyConcertEngravingRules(osmdRef.current.EngravingRules, "viewer");
             osmdHostRef.current = el;
           }
           await osmdRef.current.load(sanitizeMusicXmlForDisplay(musicXml));
@@ -233,30 +212,8 @@ export function ScoreViewer({
           const { OpenSheetMusicDisplay } = await import("opensheetmusicdisplay");
           if (cancelled) return;
           el.innerHTML = "";
-          osmdRef.current = new OpenSheetMusicDisplay(el, {
-            autoResize: false,
-            backend: "svg",
-            drawTitle: false,
-            drawSubtitle: false,
-            drawComposer: false,
-            drawCredits: false,
-            drawPartNames: false,
-            drawMeasureNumbersOnlyAtSystemStart: true,
-            drawingParameters: "compacttight",
-          });
-          const rules = osmdRef.current.EngravingRules;
-          rules.PageTopMargin = 4.6;
-          rules.PageBottomMargin = 2.8;
-          rules.PageLeftMargin = 2.0;
-          rules.PageRightMargin = 2.0;
-          rules.StaffDistance = 5.6;
-          rules.BetweenStaffDistance = 4.8;
-          rules.MinimumDistanceBetweenSystems = 7.2;
-          rules.SystemLeftMargin = 0;
-          rules.RenderPartNames = false;
-          rules.RenderPartAbbreviations = false;
-          rules.VoiceSpacingMultiplierVexflow = 0.72;
-          rules.VoiceSpacingAddendVexflow = 1.6;
+          osmdRef.current = new OpenSheetMusicDisplay(el, createConcertOsmdOptions("viewer"));
+          applyConcertEngravingRules(osmdRef.current.EngravingRules, "viewer");
           osmdHostRef.current = el;
           await osmdRef.current.load(sanitizeMusicXmlForDisplay(musicXml));
           if (cancelled) return;

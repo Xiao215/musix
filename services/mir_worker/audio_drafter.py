@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import numpy as np
 from music21 import (
     articulations,
+    bar,
     chord,
     clef,
     dynamics,
@@ -579,12 +580,81 @@ def _select_playable_chord_pitches(
     return sorted([lo_n, *inner[: max_voices - 2], hi_n])
 
 
-def _decompose_clean_durations(total_q: float) -> list[float]:
-    """Split any quarterLength (e.g. 2.5 or 3.5) into a minimal list of valid tied notation values."""
+def _decompose_clean_durations(
+    total_q: float,
+    cursor: float = 0.0,
+    beats_per_bar: int = 4,
+    is_rest: bool = False,
+) -> list[float]:
+    """Split a duration into standard tied notation values honoring Elaine Gould's metric-hierarchy rules.
+
+    Key engraving rules:
+    - In 4/4, NEVER hide the invisible middle of the bar (beat 2.0) with a rest (e.g. half rest on beats 2-3
+      or dotted-half rest on beats 1-3) or with an off-beat note crossing beat 2.0.
+      (Whole note 0..4, dotted-half 0..3, and classic quarter-half-quarter syncopation 1..3 are preserved.)
+    - In 3/4, NEVER combine beats 2+3 into a half rest (always two quarter rests).
+    - Split off-beat rests or long off-beat notes (>= 1.25q) cleanly at integer beat boundaries.
+    """
     valid = [4.0, 3.0, 2.0, 1.5, 1.0, 0.75, 0.5, 0.25]
+    start = round(cursor * 4.0) / 4.0
     rem = round(total_q * 4.0) / 4.0
+    end = round((start + rem) * 4.0) / 4.0
+    if rem < 0.24:
+        return [0.25]
+
+    if beats_per_bar == 4:
+        if is_rest:
+            if abs(start) < 1e-4 and abs(end - 4.0) < 1e-4:
+                return [4.0]
+            if start < 2.0 - 1e-4 and end > 2.0 + 1e-4:
+                return _decompose_clean_durations(
+                    2.0 - start, start, 4, True
+                ) + _decompose_clean_durations(end - 2.0, 2.0, 4, True)
+            # Off-beat rest crossing an integer beat -> complete the current beat first
+            frac = round((start - math.floor(start)) * 4.0) / 4.0
+            next_beat = math.floor(start) + 1.0
+            if frac > 1e-4 and end > next_beat + 1e-4:
+                return _decompose_clean_durations(
+                    next_beat - start, start, 4, True
+                ) + _decompose_clean_durations(end - next_beat, next_beat, 4, True)
+        else:
+            allowed_mid_crossing = (
+                (abs(start) < 1e-4 and abs(end - 4.0) < 1e-4)  # whole note 0..4
+                or (abs(start) < 1e-4 and abs(end - 3.0) < 1e-4)  # dotted half 0..3
+                or (abs(start - 1.0) < 1e-4 and abs(end - 3.0) < 1e-4)  # classic syncopation 1..3
+            )
+            if not allowed_mid_crossing and start < 2.0 - 1e-4 and end > 2.0 + 1e-4:
+                return _decompose_clean_durations(
+                    2.0 - start, start, 4, False
+                ) + _decompose_clean_durations(end - 2.0, 2.0, 4, False)
+            frac = round((start - math.floor(start)) * 4.0) / 4.0
+            next_beat = math.floor(start) + 1.0
+            if frac > 1e-4 and rem >= 1.25 - 1e-4 and end > next_beat + 1e-4:
+                return _decompose_clean_durations(
+                    next_beat - start, start, 4, False
+                ) + _decompose_clean_durations(end - next_beat, next_beat, 4, False)
+    elif beats_per_bar == 3:
+        if is_rest:
+            if abs(start) < 1e-4 and abs(end - 3.0) < 1e-4:
+                return [3.0]
+            if abs(start - 1.0) < 1e-4 and abs(end - 3.0) < 1e-4:
+                return [1.0, 1.0]
+            frac = round((start - math.floor(start)) * 4.0) / 4.0
+            next_beat = math.floor(start) + 1.0
+            if frac > 1e-4 and end > next_beat + 1e-4:
+                return _decompose_clean_durations(
+                    next_beat - start, start, 3, True
+                ) + _decompose_clean_durations(end - next_beat, next_beat, 3, True)
+        else:
+            frac = round((start - math.floor(start)) * 4.0) / 4.0
+            next_beat = math.floor(start) + 1.0
+            if frac > 1e-4 and rem > 1.0 + 1e-4 and end > next_beat + 1e-4:
+                return _decompose_clean_durations(
+                    next_beat - start, start, 3, False
+                ) + _decompose_clean_durations(end - next_beat, next_beat, 3, False)
+
     parts: list[float] = []
-    for _ in range(4):
+    for _ in range(6):
         if rem < 0.24:
             break
         pick = next((v for v in valid if v <= rem + 1e-4), 0.25)
@@ -731,7 +801,9 @@ def _fill_measure_part(
     for idx, loc in enumerate(sorted_onsets):
         if loc > cursor + 1e-4:
             gap = round((loc - cursor) * 4.0) / 4.0
-            for r_part in _decompose_clean_durations(gap):
+            for r_part in _decompose_clean_durations(
+                gap, cursor=cursor, beats_per_bar=beats_per_bar, is_rest=True
+            ):
                 m_obj.append(note.Rest(quarterLength=r_part))
             cursor = loc
 
@@ -775,7 +847,9 @@ def _fill_measure_part(
                 raw_tie_by_midi[mv] = tt
 
         spelled = [_spell_pitch_for_key(mv, k_obj) for mv in unique_midis]
-        dur_parts = _decompose_clean_durations(target_dur)
+        dur_parts = _decompose_clean_durations(
+            target_dur, cursor=cursor, beats_per_bar=beats_per_bar, is_rest=False
+        )
         abs_onset_q = round((measure_start_q + loc) * 4.0) / 4.0
         has_stacc = (
             not is_pedaled_bar
@@ -838,7 +912,9 @@ def _fill_measure_part(
 
     if cursor < beats_per_bar - 1e-4:
         rem = round((beats_per_bar - cursor) * 4.0) / 4.0
-        for r_part in _decompose_clean_durations(rem):
+        for r_part in _decompose_clean_durations(
+            rem, cursor=cursor, beats_per_bar=beats_per_bar, is_rest=True
+        ):
             m_obj.append(note.Rest(quarterLength=r_part))
 
     return notes_written
@@ -1046,21 +1122,21 @@ def _derive_section_tempos(
     if len(bar_bpms) < 12:
         return initial_bpm, tempo_changes
 
-    # Check 4-bar blocks for sustained >= 11% section tempo shifts (e.g., intro 98 -> main 112 BPM)
+    # Check 4-bar blocks for genuine structural section tempo shifts (>= 18% held across 8 bars).
+    # Avoid emitting spurious metronome markings for normal expressive rubato or coda ritardandos.
     cur_bpm = initial_bpm
     block = 4
-    for start_bar in range(block, len(bar_bpms) - block + 1, block):
+    for start_bar in range(block, max(block, len(bar_bpms) - block * 2 + 1), block):
         blk_med = float(round(statistics.median(bar_bpms[start_bar : start_bar + block])))
-        # Confirm next block also holds the shifted tempo so a single ritardando bar never triggers a mark
-        if start_bar + block * 2 <= len(bar_bpms):
-            nxt_med = float(
-                round(statistics.median(bar_bpms[start_bar + block : start_bar + block * 2]))
-            )
-            if abs(nxt_med - blk_med) > 0.09 * blk_med:
-                continue
-        ratio = blk_med / max(1.0, cur_bpm)
-        if (1.10 <= ratio <= 1.38) or (0.72 <= ratio <= 0.90):
-            tempo_changes[start_bar + 1] = float(max(52.0, min(168.0, blk_med)))
+        nxt_med = float(
+            round(statistics.median(bar_bpms[start_bar + block : start_bar + block * 2]))
+        )
+        if abs(nxt_med - blk_med) > 0.08 * blk_med:
+            continue
+        combined_med = float(round(0.5 * (blk_med + nxt_med)))
+        ratio = combined_med / max(1.0, cur_bpm)
+        if (1.18 <= ratio <= 1.42) or (0.68 <= ratio <= 0.84):
+            tempo_changes[start_bar + 1] = float(max(52.0, min(168.0, combined_med)))
             cur_bpm = tempo_changes[start_bar + 1]
 
     return initial_bpm, tempo_changes
@@ -1677,6 +1753,8 @@ def _merge_rh_lh_to_piano_grand_staff(xml_bytes: bytes) -> bytes:
                             pass
             elif t == "direction":
                 _set_direction_staff(el_c, "1")
+                if el_c.find(".//dynamics") is not None:
+                    el_c.attrib["placement"] = "below"
             elif t in ("forward", "backup") and rh_scale != 1:
                 d_el = el_c.find("duration")
                 if d_el is not None and d_el.text:
@@ -1829,6 +1907,209 @@ def _plan_lh_clefs(
     return initial_is_treble, switches
 
 
+_DYNAMIC_SCALE = ("pp", "p", "mp", "mf", "f", "ff")
+
+
+def _plan_bar_dynamics(
+    vels_by_bar: dict[int, list[float]],
+    measure_count: int,
+) -> dict[int, str]:
+    """Plan musical phrase-level dynamics without bar-by-bar dynamic chatter (Elaine Gould p. 102).
+
+    - Always emits the initial dynamic on the opening non-empty measure.
+    - Requires either a dramatic contrast (>= 2 levels, e.g. p -> mf) after >= 2 bars,
+      or a sustained 1-level shift held for >= 2 consecutive non-empty bars after >= 4 bars.
+    """
+    non_empty = [m for m in range(1, measure_count + 1) if m in vels_by_bar and vels_by_bar[m]]
+    if not non_empty:
+        return {}
+
+    raw_dyn: dict[int, str] = {
+        m: _norm_to_dynamic(statistics.mean(vels_by_bar[m])) for m in non_empty
+    }
+    level_idx = {name: i for i, name in enumerate(_DYNAMIC_SCALE)}
+
+    planned: dict[int, str] = {}
+    first_m = non_empty[0]
+    cur_dyn = raw_dyn[first_m]
+    planned[first_m] = cur_dyn
+    last_emitted_m = first_m
+
+    for i in range(1, len(non_empty)):
+        m_num = non_empty[i]
+        cand = raw_dyn[m_num]
+        if cand == cur_dyn:
+            continue
+        cur_i = level_idx.get(cur_dyn, 2)
+        cand_i = level_idx.get(cand, 2)
+        jump = abs(cand_i - cur_i)
+        bars_elapsed = m_num - last_emitted_m
+
+        if jump >= 2 and bars_elapsed >= 2:
+            planned[m_num] = cand
+            cur_dyn = cand
+            last_emitted_m = m_num
+        elif bars_elapsed >= 4 and i + 1 < len(non_empty):
+            nxt_cand = raw_dyn[non_empty[i + 1]]
+            nxt_i = level_idx.get(nxt_cand, 2)
+            # Confirm next non-empty bar stays on the same side of the previous dynamic level
+            if (cand_i > cur_i and nxt_i >= cand_i) or (cand_i < cur_i and nxt_i <= cand_i):
+                planned[m_num] = cand
+                cur_dyn = cand
+                last_emitted_m = m_num
+
+    return planned
+
+
+def _plan_rh_ottava(
+    rh_events: list[tuple[float, float, int, float, str | None]],
+    beats_per_bar: int,
+    measure_count: int,
+) -> list[tuple[int, int]]:
+    """Plan phrase-level Right-Hand 8va spans for sustained high treble passages (Gould pp. 28-31).
+
+    Returns list of inclusive (start_bar, end_bar) spans.
+    - Never opens or closes an 8va bracket mid-tie across a barline.
+    - Requires either >= 2 consecutive bars comfortably in the 8va register (min >= D5, max >= D6,
+      peak >= F#6 / 4 ledger lines) or a single bar entirely >= C6 peaking >= A6 (5 ledger lines).
+    """
+    bar_pitches: dict[int, list[int]] = {}
+    bar_starts_tied: dict[int, bool] = {}
+
+    for m_num in range(1, measure_count + 1):
+        m_start = float((m_num - 1) * beats_per_bar)
+        m_end = float(m_num * beats_per_bar)
+        evs = [ev for ev in rh_events if m_start <= ev[0] < m_end]
+        if not evs:
+            continue
+        bar_pitches[m_num] = [ev[2] for ev in evs]
+        first_onset = min(ev[0] for ev in evs)
+        bar_starts_tied[m_num] = any(
+            ev[4] in ("stop", "continue") for ev in evs if abs(ev[0] - first_onset) <= 0.05
+        )
+
+    non_empty = sorted(bar_pitches.keys())
+    if not non_empty:
+        return []
+
+    spans: list[tuple[int, int]] = []
+    idx = 0
+    while idx < len(non_empty):
+        m_start = non_empty[idx]
+        if bar_starts_tied.get(m_start, False):
+            idx += 1
+            continue
+
+        ps = bar_pitches[m_start]
+        if not (min(ps) >= 74 and max(ps) >= 86):
+            idx += 1
+            continue
+
+        # Measure how long the high treble passage sustains without dropping below C5 (72)
+        end_idx = idx
+        peak = max(ps)
+        while end_idx + 1 < len(non_empty):
+            nxt_m = non_empty[end_idx + 1]
+            if nxt_m - non_empty[end_idx] > 2:
+                break
+            nps = bar_pitches[nxt_m]
+            # Always continue through a tied release bar, or while notes remain comfortably high
+            if bar_starts_tied.get(nxt_m, False) or (min(nps) >= 72 and max(nps) >= 81):
+                end_idx += 1
+                peak = max(peak, max(nps))
+            else:
+                break
+
+        run_len = end_idx - idx + 1
+        qualifies_multi = run_len >= 2 and peak >= 90  # >= F#6 (4+ ledger lines above treble)
+        qualifies_single = run_len == 1 and min(ps) >= 84 and max(ps) >= 93  # all >= C6, peak >= A6
+        if qualifies_multi or qualifies_single:
+            spans.append((non_empty[idx], non_empty[end_idx]))
+            idx = end_idx + 1
+        else:
+            idx += 1
+
+    return spans
+
+
+def _inject_musicxml_ottava(xml_bytes: bytes, ottava_spans: list[tuple[int, int]]) -> bytes:
+    """Inject MusicXML 8va <octave-shift> brackets on Staff 1 while keeping exact sounding <pitch>."""
+    if not ottava_spans:
+        return xml_bytes
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return xml_bytes
+
+    parts = root.findall("part")
+    if not parts:
+        return xml_bytes
+    target_part = parts[0]
+
+    measures_by_num: dict[int, ET.Element] = {}
+    for m_idx, m_el in enumerate(target_part.findall("measure")):
+        try:
+            m_num = int(m_el.attrib.get("number", str(m_idx + 1)))
+        except ValueError:
+            m_num = m_idx + 1
+        measures_by_num[m_num] = m_el
+
+    def _make_shift_dir(shift_type: str) -> ET.Element:
+        d = ET.Element("direction", {"placement": "above"})
+        dt = ET.SubElement(d, "direction-type")
+        ET.SubElement(dt, "octave-shift", {"type": shift_type, "size": "8"})
+        st = ET.SubElement(d, "staff")
+        st.text = "1"
+        return d
+
+    for start_bar, end_bar in ottava_spans:
+        m_start = measures_by_num.get(start_bar)
+        m_end = measures_by_num.get(end_bar)
+        if m_start is None or m_end is None:
+            continue
+
+        # Insert 8va start immediately before the first Staff-1 note in start_bar
+        insert_idx = None
+        for idx, ch in enumerate(list(m_start)):
+            tag = ch.tag.split("}")[-1]
+            if tag == "note" and (ch.findtext("staff") or "1").strip() == "1":
+                insert_idx = idx
+                break
+        if insert_idx is None:
+            continue
+        m_start.insert(insert_idx, _make_shift_dir("down"))
+
+        # Insert 8va stop immediately after the last Staff-1 note in end_bar (before <backup>)
+        last_s1_idx = None
+        for idx, ch in enumerate(list(m_end)):
+            tag = ch.tag.split("}")[-1]
+            if tag == "note" and (ch.findtext("staff") or "1").strip() == "1":
+                last_s1_idx = idx
+        if last_s1_idx is not None:
+            m_end.insert(last_s1_idx + 1, _make_shift_dir("stop"))
+        else:
+            m_end.append(_make_shift_dir("stop"))
+
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _configure_concert_time_signature(ts_str: str) -> meter.TimeSignature:
+    """Create a music21 TimeSignature with Elaine Gould concert beaming rules.
+
+    - In 4/4: group 8th notes by half-bar (beats 1-2 | 3-4) and subdivide 16th-note secondary beams
+      cleanly at every quarter-note beat; NEVER beam across the middle of the bar (beat 2 -> 3).
+    - In 3/4: group beams cleanly by quarter-note beat (1 | 2 | 3).
+    """
+    ts_obj = meter.TimeSignature(ts_str)
+    if ts_str == "4/4":
+        ts_obj.beamSequence.partition(["1/2", "1/2"])
+        ts_obj.beamSequence[0] = ts_obj.beamSequence[0].subdivide(2)
+        ts_obj.beamSequence[1] = ts_obj.beamSequence[1].subdivide(2)
+    elif ts_str == "3/4":
+        ts_obj.beamSequence.partition(["1/4", "1/4", "1/4"])
+    return ts_obj
+
+
 def draft_score_from_audio(
     raw_bytes: bytes,
     filename: str,
@@ -1977,7 +2258,7 @@ def draft_score_from_audio(
     lh_part.append(clef.TrebleClef() if lh_initial_treble else clef.BassClef())
 
     notes_written = 0
-    last_dyn: str | None = None
+    bar_dynamics = _plan_bar_dynamics(vels_by_bar, measure_count)
     for m_num in range(1, measure_count + 1):
         m_start_q = float((m_num - 1) * beats_per_bar)
         m_end_q = float(m_num * beats_per_bar)
@@ -1987,17 +2268,14 @@ def draft_score_from_audio(
         if m_num == 1:
             m_rh.append(key.Key(k_obj.tonic, k_obj.mode))
             m_lh.append(key.Key(k_obj.tonic, k_obj.mode))
-            m_rh.append(meter.TimeSignature(ts_str))
-            m_lh.append(meter.TimeSignature(ts_str))
+            m_rh.append(_configure_concert_time_signature(ts_str))
+            m_lh.append(_configure_concert_time_signature(ts_str))
             m_rh.append(tempo.MetronomeMark(number=bpm))
         elif m_num in tempo_changes_by_bar:
             m_rh.append(tempo.MetronomeMark(number=tempo_changes_by_bar[m_num]))
 
-        if m_num in vels_by_bar:
-            bar_dyn = _norm_to_dynamic(statistics.mean(vels_by_bar[m_num]))
-            if bar_dyn != last_dyn:
-                m_rh.append(dynamics.Dynamic(bar_dyn))
-                last_dyn = bar_dyn
+        if m_num in bar_dynamics:
+            m_rh.append(dynamics.Dynamic(bar_dynamics[m_num]))
 
         bar_rh = [ev for ev in rh_events if m_start_q <= ev[0] < m_end_q]
         bar_lh = [ev for ev in lh_events if m_start_q <= ev[0] < m_end_q]
@@ -2031,8 +2309,18 @@ def draft_score_from_audio(
             arpeggio_onsets=lh_arp,
         )
 
+        if m_num == measure_count:
+            m_rh.rightBarline = bar.Barline("final")
+            m_lh.rightBarline = bar.Barline("final")
+
         rh_part.append(m_rh)
         lh_part.append(m_lh)
+
+    for p_beam in (rh_part, lh_part):
+        try:
+            p_beam.makeBeams(inPlace=True)
+        except Exception:
+            pass
 
     sc.insert(0, rh_part)
     sc.insert(0, lh_part)
@@ -2051,6 +2339,8 @@ def draft_score_from_audio(
         xml_bytes, pedal_spans_q, beats_per_bar, measure_count, tap_pedals_q=tap_pedals_q
     )
     xml_bytes = _merge_rh_lh_to_piano_grand_staff(xml_bytes)
+    rh_ottava_spans = _plan_rh_ottava(rh_events, beats_per_bar, measure_count)
+    xml_bytes = _inject_musicxml_ottava(xml_bytes, rh_ottava_spans)
 
     parsed = parse_score_bytes(xml_bytes, f"{sc.metadata.title}.musicxml")
     quality_report = judge_sheet_quality(

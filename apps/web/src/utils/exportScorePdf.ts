@@ -1,4 +1,5 @@
 import { sanitizeMusicXmlForDisplay } from "./sanitizeMusicXml";
+import { applyConcertEngravingRules, createConcertOsmdOptions } from "./osmdEngraving";
 
 export interface ExportScorePdfParams {
   musicXml: string;
@@ -191,30 +192,11 @@ export async function exportScoreAsPdf({
   const cleanTitle = (title || "Piano Sheet").trim();
 
   try {
-    const osmd = new OpenSheetMusicDisplay(offscreen, {
-      autoResize: false,
-      backend: "svg",
-      pageFormat: "A4_P",
-      drawTitle: false,
-      drawSubtitle: false,
-      drawComposer: false,
-      drawCredits: false,
-      drawPartNames: false,
-      drawMeasureNumbersOnlyAtSystemStart: true,
-      drawingParameters: "compacttight",
-    });
-
-    const rules = osmd.EngravingRules;
-    rules.PageTopMargin = 4.0;
-    rules.PageBottomMargin = 4.0;
-    rules.PageLeftMargin = 2.8;
-    rules.PageRightMargin = 2.8;
-    rules.StaffDistance = 5.4;
-    rules.BetweenStaffDistance = 4.6;
-    rules.MinimumDistanceBetweenSystems = 6.2;
-    rules.RenderPartNames = false;
-    rules.RenderPartAbbreviations = false;
-    rules.VoiceSpacingMultiplierVexflow = 0.72;
+    const osmd = new OpenSheetMusicDisplay(
+      offscreen,
+      createConcertOsmdOptions("pdf", { pageFormat: "A4_P" })
+    );
+    applyConcertEngravingRules(osmd.EngravingRules, "pdf");
 
     await osmd.load(sanitizeMusicXmlForDisplay(musicXml));
     osmd.zoom = 0.72;

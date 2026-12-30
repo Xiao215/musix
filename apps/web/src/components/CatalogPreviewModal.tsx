@@ -5,6 +5,7 @@ import type { OpenCatalogItem, PreviewPlan, WorkWithEditions } from "@musix/musi
 import { fetchCatalogPreview, type CatalogPreviewResponse } from "../api/client";
 import { ConcertPianoPlayer } from "../utils/concertPianoPlayer";
 import { sanitizeMusicXmlForDisplay } from "../utils/sanitizeMusicXml";
+import { applyConcertEngravingRules, createConcertOsmdOptions } from "../utils/osmdEngraving";
 import {
   buildTimedNoteheads,
   indexEngravedNoteheads,
@@ -151,28 +152,8 @@ export function CatalogPreviewModal({
         if (cancelled) return;
 
         host.innerHTML = "";
-        const osmd = new OpenSheetMusicDisplay(host, {
-          autoResize: false,
-          backend: "svg",
-          drawTitle: false,
-          drawSubtitle: false,
-          drawComposer: false,
-          drawCredits: false,
-          drawPartNames: false,
-          drawMeasureNumbersOnlyAtSystemStart: true,
-          drawingParameters: "compacttight",
-        });
-        const rules = osmd.EngravingRules;
-        rules.PageTopMargin = 3.2;
-        rules.PageBottomMargin = 2.4;
-        rules.PageLeftMargin = 2.0;
-        rules.PageRightMargin = 2.0;
-        rules.StaffDistance = 5.2;
-        rules.BetweenStaffDistance = 4.4;
-        rules.MinimumDistanceBetweenSystems = 6.0;
-        rules.RenderPartNames = false;
-        rules.RenderPartAbbreviations = false;
-        rules.VoiceSpacingMultiplierVexflow = 0.72;
+        const osmd = new OpenSheetMusicDisplay(host, createConcertOsmdOptions("preview"));
+        applyConcertEngravingRules(osmd.EngravingRules, "preview");
 
         await osmd.load(sanitizeMusicXmlForDisplay(preview.musicXml));
         if (cancelled) return;

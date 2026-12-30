@@ -184,9 +184,9 @@ def test_audio_drafter_compound_durations_rubato_dp_and_pedal_brackets():
         _inject_musicxml_pedals,
     )
 
-    # Compound duration decomposition never leaves broken gaps
+    # Compound duration decomposition honors 4/4 middle-of-bar clarity (Gould: half tied to dotted quarter)
     assert _decompose_clean_durations(2.5) == [2.0, 0.5]
-    assert _decompose_clean_durations(3.5) == [3.0, 0.5]
+    assert _decompose_clean_durations(3.5) == [2.0, 1.5]
     assert _decompose_clean_durations(1.75) == [1.5, 0.25]
 
     # Simultaneous tied chord keeps all voices intact across a barline
@@ -627,3 +627,82 @@ async def test_phase3_api_end_to_end_refinement_drafting_judge_and_catalog(tmp_p
         draft_ovs = ref_draft.json()["edition"]["overlays"]
         assert draft_ovs
         assert all(ov["source"] == "audio_ref:draft_source_audio" for ov in draft_ovs)
+
+
+def test_concert_engraving_standards() -> None:
+    """Verify Elaine Gould / Henle concert-edition engraving rules in audio_drafter."""
+    import xml.etree.ElementTree as ET
+
+    import services.mir_worker.audio_drafter as ad_mod
+    from services.mir_worker.audio_drafter import (
+        _decompose_clean_durations,
+        _plan_bar_dynamics,
+        _plan_rh_ottava,
+        draft_score_from_audio,
+    )
+    from services.mir_worker.models import PerformedNote
+    from services.mir_worker.score_parser import parse_score_bytes
+
+    # 1. 4/4 middle-of-bar visibility & 3/4 rest grouping (Gould pp. 154-166)
+    assert _decompose_clean_durations(2.0, cursor=1.0, beats_per_bar=4, is_rest=True) == [1.0, 1.0]
+    assert _decompose_clean_durations(3.0, cursor=0.0, beats_per_bar=4, is_rest=True) == [2.0, 1.0]
+    assert _decompose_clean_durations(4.0, cursor=0.0, beats_per_bar=4, is_rest=True) == [4.0]
+    assert _decompose_clean_durations(1.0, cursor=1.5, beats_per_bar=4, is_rest=False) == [0.5, 0.5]
+    assert _decompose_clean_durations(2.0, cursor=1.0, beats_per_bar=4, is_rest=False) == [2.0]
+    assert _decompose_clean_durations(3.0, cursor=0.0, beats_per_bar=4, is_rest=False) == [3.0]
+    assert _decompose_clean_durations(2.0, cursor=1.0, beats_per_bar=3, is_rest=True) == [1.0, 1.0]
+
+    # 2. Phrase-level dynamic restraint eliminates bar-by-bar mp/p/mp chatter
+    chattering_vels = {
+        1: [0.40],  # mp
+        2: [0.28],  # p  (1-bar blip -> suppressed)
+        3: [0.42],  # mp
+        4: [0.26],  # p  (1-bar blip -> suppressed)
+        5: [0.44],  # mp
+        6: [0.82],  # f  (>=2 level jump after >=2 bars -> emitted!)
+        7: [0.84],  # f
+    }
+    planned_dyns = _plan_bar_dynamics(chattering_vels, measure_count=7)
+    assert list(planned_dyns.keys()) == [1, 6]
+    assert planned_dyns[6] in ("f", "ff")
+
+    # 3. Phrase-level RH 8va planner activates for sustained 4+ ledger-line treble passages without breaking ties
+    high_rh_events = [
+        (0.0, 1.0, 72, 78.0, None),   # m.1 C5 (normal register)
+        (4.0, 2.0, 88, 80.0, None),   # m.2 E6
+        (6.0, 2.0, 91, 82.0, None),   # m.2 G6 (4 ledger lines)
+        (8.0, 4.0, 96, 84.0, None),   # m.3 C7 (6 ledger lines)
+        (12.0, 4.0, 67, 74.0, None),  # m.4 G4 (back to normal)
+    ]
+    assert _plan_rh_ottava(high_rh_events, beats_per_bar=4, measure_count=4) == [(2, 3)]
+
+    # 4. End-to-end MusicXML: light-heavy final barline, below-staff dynamics, 8va preserves sounding MIDI pitch
+    notes: list[PerformedNote] = []
+    # 4 bars of 4/4 at 120 BPM (0.5s per quarter); bars 3-4 sit in 8va range (E6..C7)
+    for m_idx in range(4):
+        for step in range(8):
+            t_on = (m_idx * 4.0 + step * 0.5) * 0.5 + 0.1
+            rh_p = (91 + (step % 3) * 2) if m_idx >= 2 else (67 + (step % 4))
+            lh_p = 48 if step % 4 == 0 else 55
+            notes.append(PerformedNote(midi=rh_p, onset_sec=t_on, offset_sec=t_on + 0.22, velocity=78.0))
+            if step % 2 == 0:
+                notes.append(PerformedNote(midi=lh_p, onset_sec=t_on, offset_sec=t_on + 0.45, velocity=72.0))
+
+    orig_neural = ad_mod.transcribe_audio_neural
+    ad_mod.transcribe_audio_neural = lambda _b, _f: (notes, [], 8.4, "MockNeural")
+    try:
+        draft = draft_score_from_audio(b"mock", "engraving_std.wav", title="Engraving Standard")
+    finally:
+        ad_mod.transcribe_audio_neural = orig_neural
+
+    root = ET.fromstring(draft.musicxml_bytes)
+    measures = root.findall(".//part/measure")
+    assert measures[-1].findtext(".//barline/bar-style") == "light-heavy"
+    dyn_dirs = [d for d in root.findall(".//direction") if d.find(".//dynamics") is not None]
+    assert dyn_dirs and all(d.attrib.get("placement") == "below" for d in dyn_dirs)
+    shifts = root.findall(".//direction-type/octave-shift")
+    assert [s.attrib.get("type") for s in shifts] == ["down", "stop"]
+
+    # Sounding MIDI pitches under 8va remain exact (no octave shift bug during playback/scoring)
+    parsed = parse_score_bytes(draft.musicxml_bytes, "engraving_std.musicxml")
+    assert max(n.midi for n in parsed.notes) >= 95

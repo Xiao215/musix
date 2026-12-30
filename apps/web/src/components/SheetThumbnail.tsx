@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Music } from "lucide-react";
 import { fetchEditionMusicXml } from "../api/client";
 import { sanitizeMusicXmlForDisplay } from "../utils/sanitizeMusicXml";
+import { applyConcertEngravingRules, createConcertOsmdOptions } from "../utils/osmdEngraving";
 
 // Module-level cache so rendered first-page previews persist instantaneously across view switches
 const svgCache = new Map<string, string>();
@@ -56,30 +57,14 @@ export function SheetThumbnail({ editionId, title, composer }: SheetThumbnailPro
           document.body.appendChild(offscreen);
 
           try {
-            const osmd = new OpenSheetMusicDisplay(offscreen, {
-              autoResize: false,
-              backend: "svg",
-              drawTitle: false,
-              drawSubtitle: false,
-              drawComposer: false,
-              drawCredits: false,
-              drawPartNames: false,
-              drawMeasureNumbersOnlyAtSystemStart: true,
-              drawFromMeasureNumber: 0,
-              drawUpToMeasureNumber: 28,
-              drawingParameters: "compacttight",
-            });
-            const rules = osmd.EngravingRules;
-            rules.PageTopMargin = 3.2;
-            rules.PageBottomMargin = 1.6;
-            rules.PageLeftMargin = 1.4;
-            rules.PageRightMargin = 1.4;
-            rules.StaffDistance = 4.8;
-            rules.BetweenStaffDistance = 4.0;
-            rules.MinimumDistanceBetweenSystems = 5.4;
-            rules.RenderPartNames = false;
-            rules.RenderPartAbbreviations = false;
-            rules.VoiceSpacingMultiplierVexflow = 0.68;
+            const osmd = new OpenSheetMusicDisplay(
+              offscreen,
+              createConcertOsmdOptions("thumbnail", {
+                drawFromMeasureNumber: 0,
+                drawUpToMeasureNumber: 28,
+              })
+            );
+            applyConcertEngravingRules(osmd.EngravingRules, "thumbnail");
 
             await osmd.load(sanitizeMusicXmlForDisplay(xml));
             if (cancelled) return;
