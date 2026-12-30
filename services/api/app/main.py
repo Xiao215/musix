@@ -2172,8 +2172,19 @@ async def draft_sheet_from_audio(
         parsed = parse_score_bytes(draft.musicxml_bytes, f"{eff_title or eff_filename}.musicxml")
         return draft, parsed, audio_bytes, eff_filename
 
+    from services.mir_worker.piano_confidence import LowConfidenceExtractionError
+
     try:
         draft, parsed, src_audio_bytes, eff_filename = await asyncio.to_thread(_run_draft)
+    except LowConfidenceExtractionError as exc:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": str(exc),
+                "code": "LOW_PIANO_CONFIDENCE",
+                "confidence": exc.report.to_dict(),
+            },
+        )
     except _DECODE_ERRORS as exc:
         raise HTTPException(
             status_code=422, detail=f"Could not transcribe uploaded audio/MIDI: {exc}"
@@ -2267,6 +2278,7 @@ class DraftFromVideoRequest(BaseModel):
     title: str = ""
     composer: str = ""
     timeSignatureHint: str = ""
+    allowLowConfidence: bool = False
 
 
 async def _persist_video_draft_result(
@@ -2355,6 +2367,7 @@ async def _persist_video_draft_result(
             "measuresDrafted": draft.measures_drafted,
             "diagnostics": draft.diagnostics,
             "quality": draft.quality_report,
+            "confidence": draft.extraction_confidence,
         },
     }
 
@@ -2363,6 +2376,7 @@ async def _persist_video_draft_result(
 async def draft_sheet_from_video(req: DraftFromVideoRequest, request: Request):
     """Extract piano audio from a YouTube or Bilibili video URL via yt-dlp and transcribe into grand-staff MusicXML."""
     from services.mir_worker.audio_drafter import draft_score_from_audio
+    from services.mir_worker.piano_confidence import LowConfidenceExtractionError
     from services.mir_worker.sheet_metadata import normalize_sheet_metadata_with_ai
     from services.mir_worker.video_extractor import extract_video_piano_audio
 
@@ -2392,12 +2406,22 @@ async def draft_sheet_from_video(req: DraftFromVideoRequest, request: Request):
             title=eff_title,
             composer=eff_composer,
             time_signature_hint=req.timeSignatureHint.strip() or None,
+            allow_low_confidence=req.allowLowConfidence,
         )
         parsed = parse_score_bytes(draft.musicxml_bytes, f"{eff_title}.musicxml")
         return draft, parsed
 
     try:
         draft, parsed = await asyncio.to_thread(_draft_extracted)
+    except LowConfidenceExtractionError as exc:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": str(exc),
+                "code": "LOW_PIANO_CONFIDENCE",
+                "confidence": exc.report.to_dict(),
+            },
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except _DECODE_ERRORS as exc:
@@ -2423,6 +2447,7 @@ def _format_sse(event: str, payload: dict) -> str:
 async def draft_sheet_from_video_stream(req: DraftFromVideoRequest, request: Request):
     """Stream real-time video audio extraction, chunk-by-chunk neural note transcription, and engraving over SSE."""
     from services.mir_worker.audio_drafter import draft_score_from_audio
+    from services.mir_worker.piano_confidence import LowConfidenceExtractionError
     from services.mir_worker.sheet_metadata import normalize_sheet_metadata_with_ai
     from services.mir_worker.video_extractor import extract_video_piano_audio
 
@@ -2507,6 +2532,13 @@ async def draft_sheet_from_video_stream(req: DraftFromVideoRequest, request: Req
                                 "notesTotal": info.get("notesTotal"),
                             },
                         )
+                    elif ev_type == "confidence":
+                        _push_sync(
+                            "confidence",
+                            {
+                                "confidence": info.get("confidence"),
+                            },
+                        )
                     else:
                         _push_sync(
                             "stage",
@@ -2525,6 +2557,7 @@ async def draft_sheet_from_video_stream(req: DraftFromVideoRequest, request: Req
                         composer=eff_composer,
                         time_signature_hint=req.timeSignatureHint.strip() or None,
                         on_progress=_on_progress,
+                        allow_low_confidence=req.allowLowConfidence,
                     )
                     parsed = parse_score_bytes(draft.musicxml_bytes, f"{eff_title}.musicxml")
                     return draft, parsed
@@ -2549,6 +2582,18 @@ async def draft_sheet_from_video_stream(req: DraftFromVideoRequest, request: Req
                     parsed=parsed,
                 )
                 await queue.put(("complete", {"progress": 1.0, **result}))
+            except LowConfidenceExtractionError as exc:
+                await queue.put(
+                    (
+                        "error",
+                        {
+                            "detail": str(exc),
+                            "code": "LOW_PIANO_CONFIDENCE",
+                            "confidence": exc.report.to_dict(),
+                            "status": 422,
+                        },
+                    )
+                )
             except ValueError as exc:
                 await queue.put(("error", {"detail": str(exc), "status": 400}))
             except RuntimeError as exc:

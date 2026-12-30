@@ -29,9 +29,14 @@ from music21 import (
 )
 from music21.musicxml import m21ToXml
 
-from .audio_transcriber import transcribe_audio_bytes, transcribe_midi_bytes
+from .audio_transcriber import decode_audio_bytes, transcribe_audio_bytes, transcribe_midi_bytes
 from .models import PerformedNote, PerformedPedal
 from .neural_transcriber import transcribe_audio_neural
+from .piano_confidence import (
+    LowConfidenceExtractionError,
+    assess_audio_precheck,
+    assess_transcription_confidence,
+)
 from .score_parser import parse_score_bytes
 from .score_refiner import _norm_to_dynamic, _normalize_velocity, judge_sheet_quality
 
@@ -46,6 +51,7 @@ class AudioDraftResult:
     measures_drafted: int
     quality_report: dict
     diagnostics: list[str]
+    extraction_confidence: dict | None = None
 
 
 def _cluster_chord_onsets(
@@ -2170,10 +2176,14 @@ def draft_score_from_audio(
     composer: str = "",
     time_signature_hint: str | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
+    allow_low_confidence: bool = False,
 ) -> AudioDraftResult:
     """Draft a clean, grand-staff canonical MusicXML score directly from solo piano audio or MIDI."""
     lower = filename.lower()
     diagnostics: list[str] = []
+    decoded_audio: np.ndarray | None = None
+    decoded_sr: int = 0
+    confidence_dict: dict | None = None
 
     def _emit(payload: dict[str, Any]) -> None:
         if on_progress is not None:
@@ -2189,6 +2199,19 @@ def draft_score_from_audio(
             f"{'span' if len(pedals) == 1 else 'spans'}."
         )
     else:
+        # Fast (<150ms) solo-piano acoustic pre-screen before running neural transcription
+        try:
+            decoded_audio, decoded_sr = decode_audio_bytes(raw_bytes, filename)
+        except Exception:
+            decoded_audio, decoded_sr = None, 0
+
+        if decoded_audio is not None and decoded_sr > 0:
+            pre_conf = assess_audio_precheck(decoded_audio, decoded_sr)
+            if pre_conf.should_reject and not allow_low_confidence:
+                raise LowConfidenceExtractionError(pre_conf)
+            if pre_conf.level == "medium":
+                _emit({"type": "confidence", "confidence": pre_conf.to_dict()})
+
         if on_progress is not None:
             def _handle_chunk(chunk_info: dict[str, Any]) -> None:
                 _emit({"type": "chunk", **chunk_info})
@@ -2211,6 +2234,17 @@ def draft_score_from_audio(
                 f"Polyphonic audio transcriber extracted {len(notes)} note events and "
                 f"{len(pedals)} sustain pedal {'span' if len(pedals) == 1 else 'spans'}."
             )
+
+        if decoded_audio is not None and decoded_sr > 0 and notes:
+            post_conf = assess_transcription_confidence(
+                notes, duration_sec, audio=decoded_audio, sr=decoded_sr
+            )
+            confidence_dict = post_conf.to_dict()
+            _emit({"type": "confidence", "confidence": confidence_dict})
+            if post_conf.should_reject and not allow_low_confidence:
+                raise LowConfidenceExtractionError(post_conf)
+            if post_conf.level != "high":
+                diagnostics.append(post_conf.summary)
 
     if not notes:
         raise ValueError("No pitched piano notes were detected in the uploaded audio.")
@@ -2442,4 +2476,5 @@ def draft_score_from_audio(
         measures_drafted=measure_count,
         quality_report=quality_report,
         diagnostics=diagnostics,
+        extraction_confidence=confidence_dict,
     )

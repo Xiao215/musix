@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
-import { Check, Loader2, Music2, Sparkles, X } from "lucide-react";
-import type { LiveExtractionNote } from "../api/client";
+import { AlertTriangle, Check, Loader2, Music2, Sparkles, X } from "lucide-react";
+import type { LiveExtractionNote, PianoConfidenceInfo } from "../api/client";
 
 export type ExtractionStage =
   | "downloading"
@@ -24,6 +24,7 @@ export interface LiveExtractionState {
   estimatedBpm: number | null;
   estimatedTimeSignature: string | null;
   measuresDrafted: number | null;
+  confidence?: PianoConfidenceInfo | null;
 }
 
 interface LiveExtractionCardProps {
@@ -348,6 +349,12 @@ export function LiveExtractionCard({
           )}
           {state.measuresDrafted && (
             <span className="live-extract-pill">{state.measuresDrafted} bars</span>
+          )}
+          {state.confidence && state.confidence.level === "medium" && (
+            <span className="live-extract-pill warn" title={state.confidence.summary}>
+              <AlertTriangle size={11} aria-hidden="true" />
+              Mixed audio · {Math.round(state.confidence.score)}% solo-piano confidence
+            </span>
           )}
         </div>
       </div>

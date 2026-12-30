@@ -828,6 +828,10 @@ def test_video_url_allowlist_and_google_auth_tokens():
         "http://www.youtube.com/watch?v=123",
         "https://127.0.0.1/video.mp4",
         "https://evil.example.com/video.mp4",
+        "https://music.youtube.com/@HOYOMiX",
+        "https://www.youtube.com/channel/UC12345",
+        "https://www.youtube.com/playlist?list=PL123",
+        "https://space.bilibili.com/419743655",
     ]:
         with pytest.raises(ValueError):
             validate_video_url(bad)
@@ -1023,6 +1027,50 @@ async def test_video_draft_sse_stream_emits_live_chunks_and_saves_sheet(agent_ap
     complete_payload = events[-1][1]
     assert complete_payload["work"]["title"] == "Nocturne Test"
     assert complete_payload["edition"]["sourceType"] == "video_draft"
+
+
+@pytest.mark.asyncio
+async def test_piano_confidence_gate_rejects_full_mix_and_allows_override(agent_api_client):
+    import numpy as np
+
+    from services.mir_worker.piano_confidence import assess_audio_precheck
+    from services.mir_worker.synth_test_utils import audio_to_wav_bytes
+    from services.mir_worker.video_extractor import ExtractedVideoAudio
+
+    # Build a noisy full-mix / percussion-heavy synthetic waveform (non-piano)
+    rng = np.random.default_rng(7)
+    sr = 22050
+    t = np.linspace(0.0, 6.0, 6 * sr, endpoint=False, dtype=np.float32)
+    mix = (
+        0.22 * np.sin(2.0 * np.pi * 220.0 * t)
+        + 0.16 * np.sin(2.0 * np.pi * 5400.0 * t)
+        + 0.15 * rng.normal(0.0, 1.0, len(t)).astype(np.float32)
+    )
+    pre = assess_audio_precheck(mix, sr)
+    assert pre.should_reject is True
+    assert pre.level == "low"
+    assert pre.score < 45.0
+
+    mock_mix_video = ExtractedVideoAudio(
+        wav_bytes=audio_to_wav_bytes(mix, sr),
+        title="Full Orchestral Boss Theme",
+        channel="Soundtrack Channel",
+        platform="youtube",
+        duration_sec=6.0,
+    )
+    with patch("services.mir_worker.video_extractor.extract_video_piano_audio", return_value=mock_mix_video):
+        res_reject = await agent_api_client.post(
+            "/api/sheets/draft-from-video-stream",
+            json={
+                "url": "https://music.youtube.com/watch?v=abc123XYZ",
+                "title": "Full Orchestral Boss Theme",
+                "composer": "Soundtrack Channel",
+            },
+        )
+    assert res_reject.status_code == 200
+    assert "event: error" in res_reject.text
+    assert "LOW_PIANO_CONFIDENCE" in res_reject.text
+
 
 
 

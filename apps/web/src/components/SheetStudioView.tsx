@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   Cloud,
   FileUp,
@@ -20,11 +21,13 @@ import {
   importCatalogEntry,
   importScoreFromUrl,
   logoutAuth,
+  LowPianoConfidenceError,
   omrImportSheet,
   searchOpenCatalog,
   uploadSheetFile,
   type AuthStatus,
   type LiveExtractionNote,
+  type PianoConfidenceInfo,
 } from "../api/client";
 import { tagChipStyle } from "../utils/tagColors";
 import { CatalogPreviewModal } from "./CatalogPreviewModal";
@@ -93,6 +96,10 @@ export function SheetStudioView({
   const [importingCatalogId, setImportingCatalogId] = useState<string | null>(null);
   const [previewItem, setPreviewItem] = useState<OpenCatalogItem | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
+  const [lowConfidenceRejection, setLowConfidenceRejection] = useState<{
+    url: string;
+    confidence: PianoConfidenceInfo;
+  } | null>(null);
 
   // Additive OR tag filter (selfmp3-style): any sheet carrying at least one selected tag matches,
   // ranked with most matching tags first.
@@ -176,10 +183,11 @@ export function SheetStudioView({
     setOmniBusy(null);
   };
 
-  const handleSubmitOmniLink = async () => {
-    const clean = omniLink.trim();
+  const handleSubmitOmniLink = async (overrideUrl?: string, allowLowConfidence = false) => {
+    const clean = (overrideUrl ?? omniLink).trim();
     if (!clean || omniBusy) return;
     setImportError(null);
+    setLowConfidenceRejection(null);
     const isVideo = VIDEO_URL_RE.test(clean);
     setOmniBusy(isVideo ? "Extracting from video..." : "Importing URL...");
     try {
@@ -202,10 +210,11 @@ export function SheetStudioView({
           estimatedBpm: null,
           estimatedTimeSignature: null,
           measuresDrafted: null,
+          confidence: null,
         });
 
         const res = await draftSheetFromVideoStream(
-          { url: clean },
+          { url: clean, allowLowConfidence },
           (ev) => {
             if (ev.type === "metadata") {
               setLiveExtraction((prev) => ({
@@ -223,6 +232,7 @@ export function SheetStudioView({
                   estimatedBpm: null,
                   estimatedTimeSignature: null,
                   measuresDrafted: null,
+                  confidence: null,
                 }),
                 stage: ev.stage ?? "transcribing",
                 label: ev.label ?? "Listening & transcribing piano notes...",
@@ -276,6 +286,10 @@ export function SheetStudioView({
                     }
                   : prev
               );
+            } else if (ev.type === "confidence" && ev.confidence) {
+              setLiveExtraction((prev) =>
+                prev ? { ...prev, confidence: ev.confidence } : prev
+              );
             } else if (ev.type === "stage") {
               setLiveExtraction((prev) =>
                 prev
@@ -319,6 +333,8 @@ export function SheetStudioView({
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         // User cancelled cleanly
+      } else if (err instanceof LowPianoConfidenceError) {
+        setLowConfidenceRejection({ url: clean, confidence: err.confidence });
       } else {
         setImportError(err instanceof Error ? err.message : "Import failed.");
       }
@@ -492,6 +508,54 @@ export function SheetStudioView({
             notesVersion={liveNotesVersion}
             onCancel={handleCancelExtraction}
           />
+        )}
+
+        {lowConfidenceRejection && (
+          <section className="confidence-reject-card" role="alert">
+            <div className="confidence-reject-header">
+              <div className="confidence-reject-title-row">
+                <AlertTriangle size={15} className="confidence-reject-icon" aria-hidden="true" />
+                <strong>Not a solo piano recording</strong>
+                <span className="confidence-score-pill">
+                  {Math.round(lowConfidenceRejection.confidence.score)}% solo-piano confidence
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon"
+                aria-label="Dismiss confidence notice"
+                onClick={() => setLowConfidenceRejection(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <p className="confidence-reject-summary">
+              {lowConfidenceRejection.confidence.summary}
+            </p>
+            {lowConfidenceRejection.confidence.reasons.length > 0 && (
+              <ul className="confidence-reject-reasons">
+                {lowConfidenceRejection.confidence.reasons.slice(0, 3).map((r) => (
+                  <li key={r}>{r}</li>
+                ))}
+              </ul>
+            )}
+            <div className="confidence-reject-actions">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void handleSubmitOmniLink(lowConfidenceRejection.url, true)}
+              >
+                Extract anyway
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setLowConfidenceRejection(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          </section>
         )}
 
         {importError && (

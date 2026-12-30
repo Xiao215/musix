@@ -44,6 +44,21 @@ def validate_video_url(raw_url: str) -> tuple[str, str]:
             "Only YouTube (youtube.com, youtu.be) and Bilibili (bilibili.com, b23.tv) URLs are supported."
         )
     platform = "bilibili" if ("bilibili" in host or host == "b23.tv") else "youtube"
+    path_lower = (parsed.path or "").strip().lower()
+    if platform == "youtube":
+        # Reject channel/artist/handle/playlist-only pages upfront instead of letting yt-dlp scrape a channel
+        if (
+            path_lower in ("", "/")
+            or path_lower.startswith(("/@", "/channel/", "/c/", "/user/", "/browse/", "/playlist"))
+        ):
+            raise ValueError(
+                "Please paste a link to a single song or video (not a channel, artist, or playlist page)."
+            )
+    elif platform == "bilibili":
+        if host.startswith("space.") or path_lower in ("", "/") or path_lower.startswith("/opus/"):
+            raise ValueError(
+                "Please paste a link to a single Bilibili video (e.g., bilibili.com/video/BV...)."
+            )
     # Strip noisy Bilibili tracking query params (keep p= part number if present)
     if platform == "bilibili" and host != "b23.tv" and parsed.query:
         from urllib.parse import parse_qs, urlencode, urlunparse

@@ -577,8 +577,27 @@ export interface LiveExtractionNote {
   arrivedAtMs: number;
 }
 
+export interface PianoConfidenceInfo {
+  score: number;
+  level: "high" | "medium" | "low";
+  shouldReject: boolean;
+  summary: string;
+  reasons: string[];
+}
+
+export class LowPianoConfidenceError extends Error {
+  readonly code = "LOW_PIANO_CONFIDENCE";
+  readonly confidence: PianoConfidenceInfo;
+
+  constructor(message: string, confidence: PianoConfidenceInfo) {
+    super(message);
+    this.name = "LowPianoConfidenceError";
+    this.confidence = confidence;
+  }
+}
+
 export interface VideoExtractionProgressEvent {
-  type: "stage" | "metadata" | "chunk" | "stats" | "complete" | "error";
+  type: "stage" | "metadata" | "chunk" | "stats" | "confidence" | "complete" | "error";
   stage?: "downloading" | "transcribing" | "analyzing" | "engraving" | "saving" | "done";
   label?: string;
   progress?: number;
@@ -596,6 +615,8 @@ export interface VideoExtractionProgressEvent {
   estimatedTimeSignature?: string;
   measuresDrafted?: number;
   notesTotal?: number;
+  confidence?: PianoConfidenceInfo;
+  code?: string;
   detail?: string;
 }
 
@@ -624,6 +645,7 @@ export async function draftSheetFromVideoStream(
     title?: string;
     composer?: string;
     timeSignatureHint?: string;
+    allowLowConfidence?: boolean;
   },
   onEvent: (ev: VideoExtractionProgressEvent) => void,
   signal?: AbortSignal
@@ -681,7 +703,12 @@ export async function draftSheetFromVideoStream(
         typeof parsed.detail === "string" && parsed.detail
           ? parsed.detail
           : "Video extraction failed.";
-      onEvent({ type: "error", detail: msg });
+      const conf = parsed.confidence as PianoConfidenceInfo | undefined;
+      const code = typeof parsed.code === "string" ? parsed.code : undefined;
+      onEvent({ type: "error", detail: msg, code, confidence: conf });
+      if (code === "LOW_PIANO_CONFIDENCE" && conf) {
+        throw new LowPianoConfidenceError(msg, conf);
+      }
       throw new Error(msg);
     }
     if (eventName === "complete") {
@@ -698,7 +725,8 @@ export async function draftSheetFromVideoStream(
       eventName === "stage" ||
       eventName === "metadata" ||
       eventName === "chunk" ||
-      eventName === "stats"
+      eventName === "stats" ||
+      eventName === "confidence"
     ) {
       onEvent({
         ...(parsed as unknown as VideoExtractionProgressEvent),
