@@ -49,6 +49,7 @@ export function CatalogPreviewModal({
   const noteElMapRef = useRef<Map<number, Element>>(new Map());
   const litIdsRef = useRef<Set<number>>(new Set());
   const lastScrollBucketRef = useRef<number | null>(null);
+  const userScrolledRef = useRef(false);
   const [renderRev, setRenderRev] = useState(0);
 
   // Concert Grand Piano audio preview
@@ -93,6 +94,7 @@ export function CatalogPreviewModal({
     setIsPlaying(false);
     setAudioError(null);
     lastScrollBucketRef.current = null;
+    userScrolledRef.current = false;
 
     fetchCatalogPreview(item.id)
       .then((res) => {
@@ -132,7 +134,7 @@ export function CatalogPreviewModal({
     };
   }, [item.id]);
 
-  // Render opening 16 measures directly into the live modal canvas & index noteheads for comet animation
+  // Render full multi-page score directly into the live modal canvas & index noteheads for comet animation
   useEffect(() => {
     const host = osmdHostRef.current;
     if (!preview?.musicXml || !host) return;
@@ -158,8 +160,6 @@ export function CatalogPreviewModal({
           drawCredits: false,
           drawPartNames: false,
           drawMeasureNumbersOnlyAtSystemStart: true,
-          drawFromMeasureNumber: 0,
-          drawUpToMeasureNumber: 16,
           drawingParameters: "compacttight",
         });
         const rules = osmd.EngravingRules;
@@ -225,8 +225,8 @@ export function CatalogPreviewModal({
     });
     litIdsRef.current = nextLit;
 
-    if (isPlaying && activeY !== null && scrollBodyRef.current) {
-      const bucket = Math.round(activeY / 75) * 75;
+    if (isPlaying && activeY !== null && scrollBodyRef.current && !userScrolledRef.current) {
+      const bucket = Math.round(activeY / 140) * 140;
       if (lastScrollBucketRef.current !== bucket) {
         lastScrollBucketRef.current = bucket;
         const body = scrollBodyRef.current;
@@ -262,6 +262,8 @@ export function CatalogPreviewModal({
     const ok = await player.play(playTime);
     setAudioLoading(false);
     if (ok) {
+      userScrolledRef.current = false;
+      lastScrollBucketRef.current = null;
       setIsPlaying(true);
     } else {
       setAudioError("Could not start piano preview.");
@@ -282,6 +284,8 @@ export function CatalogPreviewModal({
   const commitDrag = () => {
     if (!dragging) return;
     setDragging(false);
+    userScrolledRef.current = false;
+    lastScrollBucketRef.current = null;
     setPlayTime(dragSecRef.current);
     playerRef.current?.seek(dragSecRef.current);
   };
@@ -293,6 +297,7 @@ export function CatalogPreviewModal({
     const id = Number(node.getAttribute("data-mnh"));
     const timed = timedNotes.find((n) => n.id === id);
     if (!timed) return;
+    userScrolledRef.current = false;
     setPlayTime(timed.startSec);
     playerRef.current?.seek(timed.startSec);
   };
@@ -450,7 +455,16 @@ export function CatalogPreviewModal({
           </div>
         )}
 
-        <div ref={scrollBodyRef} className="catalog-preview-body">
+        <div
+          ref={scrollBodyRef}
+          className="catalog-preview-body"
+          onWheel={() => {
+            if (isPlaying) userScrolledRef.current = true;
+          }}
+          onTouchMove={() => {
+            if (isPlaying) userScrolledRef.current = true;
+          }}
+        >
           {loading ? (
             <div className="empty-state" style={{ padding: "56px 20px" }}>
               <Loader2 size={20} className="spin" />
