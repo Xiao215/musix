@@ -58,6 +58,7 @@ import {
 import { AiSidePanel } from "./components/AiSidePanel";
 import { AnalysisInspector } from "./components/AnalysisInspector";
 import { ScorePlaybackBar } from "./components/ScorePlaybackBar";
+import { exportScoreAsPdf } from "./utils/exportScorePdf";
 import { ScoreViewer } from "./components/ScoreViewer";
 import { SettingsModal } from "./components/SettingsModal";
 import { SheetStudioView } from "./components/SheetStudioView";
@@ -229,11 +230,28 @@ export function App() {
   const [previewPlan, setPreviewPlan] = useState<PreviewPlan | null>(null);
   const [previewRevision, setPreviewRevision] = useState(0);
   const [studioNotice, setStudioNotice] = useState<string | null>(null);
+  const [exportingPdf, setExportingPdf] = useState(false);
 
   const musicXml =
     loadedXml && activeEdition && loadedXml.editionId === activeEdition.id
       ? loadedXml.xml
       : null;
+
+  const handleExportPdf = useCallback(async () => {
+    if (!activeWork || !musicXml || exportingPdf) return;
+    setExportingPdf(true);
+    try {
+      await exportScoreAsPdf({
+        musicXml,
+        title: activeWork.title,
+        composer: activeWork.composer,
+      });
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : "Could not export sheet as PDF.");
+    } finally {
+      setExportingPdf(false);
+    }
+  }, [activeWork, musicXml, exportingPdf]);
 
   useEffect(() => {
     setStudioNotice(null);
@@ -1551,15 +1569,30 @@ export function App() {
                       />
                     </div>
 
-                    <a
-                      className="btn btn-sm sheet-rail-xml"
-                      href={getEditionMusicXmlDownloadUrl(activeEdition.id)}
-                      download
-                      title="Download MusicXML"
-                    >
-                      <Download size={13.5} />
-                      Export XML
-                    </a>
+                    <div className="sheet-rail-section sheet-rail-exports">
+                      <button
+                        type="button"
+                        className="btn btn-sm sheet-rail-xml"
+                        disabled={!musicXml || exportingPdf}
+                        onClick={() => void handleExportPdf()}
+                        title="Save or print multi-page A4 vector PDF"
+                      >
+                        {exportingPdf ? (
+                          <Loader2 size={13.5} className="spin" />
+                        ) : (
+                          <Download size={13.5} />
+                        )}
+                        {exportingPdf ? "Preparing PDF..." : "Export PDF"}
+                      </button>
+                      <a
+                        className="sheet-rail-sublink"
+                        href={getEditionMusicXmlDownloadUrl(activeEdition.id)}
+                        download
+                        title="Download raw MusicXML file"
+                      >
+                        Download MusicXML
+                      </a>
+                    </div>
                   </aside>
 
                   <div className="sheet-page-main">

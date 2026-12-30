@@ -2577,6 +2577,25 @@ textarea:focus-visible {
   width: 100%;
 }
 
+.sheet-rail-exports {
+  gap: 8px;
+}
+
+.sheet-rail-sublink {
+  display: inline-block;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  text-decoration: none;
+  transition: color 140ms ease;
+}
+
+.sheet-rail-sublink:hover {
+  color: var(--ink-primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 .sheet-page-main {
   display: flex;
   flex-direction: column;
