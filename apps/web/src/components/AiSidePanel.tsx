@@ -619,17 +619,33 @@ export function AiSidePanel({
     return items;
   }, [activeSession]);
 
-  if (!open) return null;
+  const [mounted, setMounted] = useState(open);
+
+  useEffect(() => {
+    if (open) {
+      setMounted(true);
+      return;
+    }
+    if (!mounted) return;
+    const t = window.setTimeout(() => setMounted(false), 200);
+    return () => window.clearTimeout(t);
+  }, [open, mounted]);
+
+  if (!mounted) return null;
+
+  const panelState = open ? "open" : "closing";
 
   return (
     <>
       <div
         className="ai-sidepanel-backdrop"
+        data-state={panelState}
         onClick={onClose}
         aria-hidden="true"
       />
       <aside
         className="ai-sidepanel"
+        data-state={panelState}
         aria-label="Musix AI Sheet Assistant"
         role="complementary"
       >
