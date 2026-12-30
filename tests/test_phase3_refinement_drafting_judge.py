@@ -746,3 +746,26 @@ def test_concert_engraving_standards() -> None:
     )
     assert bar_cnt == 2
     assert trimmed_q[-1][1] == 4.0
+
+    # 6. Gould furthest-from-middle-line stem direction rule on beamed groups
+    from music21 import clef as m21_clef
+    from music21 import note as m21_note
+    from music21 import stream as m21_stream
+
+    from services.mir_worker.audio_drafter import (
+        _apply_gould_stem_directions,
+        _configure_concert_time_signature,
+    )
+
+    p_tr = m21_stream.Part()
+    p_tr.append(m21_clef.TrebleClef())
+    m_tr = m21_stream.Measure(number=1)
+    m_tr.append(_configure_concert_time_signature("4/4"))
+    for nm, dur in [("B4", 0.25), ("A4", 0.25), ("E5", 0.5), ("C#5", 0.25), ("B4", 0.25), ("A4", 0.5)]:
+        m_tr.append(m21_note.Note(nm, quarterLength=dur))
+    m_tr.append(m21_note.Rest(quarterLength=2.0))
+    p_tr.append(m_tr)
+    p_tr.makeBeams(inPlace=True, setStemDirections=False)
+    _apply_gould_stem_directions(p_tr, initial_is_treble=True)
+    # E5 is +3 steps above B4 vs A4 -1 step below -> entire beamed group must go DOWN
+    assert all(n.stemDirection == "down" for n in m_tr.notes)

@@ -2117,6 +2117,99 @@ def _inject_musicxml_ottava(xml_bytes: bytes, ottava_spans: list[tuple[int, int]
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
+_DIATONIC_STEP_IDX = {"C": 0, "D": 1, "E": 2, "F": 3, "G": 4, "A": 5, "B": 6}
+
+
+def _apply_gould_stem_directions(part: stream.Part, initial_is_treble: bool = True) -> None:
+    """Apply Elaine Gould's furthest-from-middle-line stem rule across single notes, chords, and beams.
+
+    - Single notes / chords: furthest notehead from middle line (B4 in treble, D3 in bass) decides;
+      notes on or equidistant around the middle line default to stem down.
+    - Beamed groups: the note furthest from the middle line across the whole beam group decides,
+      preventing music21's default heuristic from pushing high treble beams above the staff.
+    """
+    cur_mid = 34 if initial_is_treble else 22  # B4 = 4*7+6 = 34 (Treble), D3 = 3*7+1 = 22 (Bass)
+
+    def _diatonic_positions(el: note.Note | chord.Chord) -> list[int]:
+        pitches = [el.pitch] if isinstance(el, note.Note) else list(el.pitches)
+        out: list[int] = []
+        for p in pitches:
+            step_i = _DIATONIC_STEP_IDX.get(p.step, 0)
+            oct_i = p.octave if p.octave is not None else 4
+            out.append(oct_i * 7 + step_i)
+        return out
+
+    def _choose_dir(elements: list[note.Note | chord.Chord], mid_line: int) -> str:
+        positions: list[int] = []
+        for el in elements:
+            positions.extend(_diatonic_positions(el))
+        if not positions:
+            return "down"
+        max_above = max(pos - mid_line for pos in positions)
+        max_below = max(mid_line - pos for pos in positions)
+        if max_above > max_below:
+            return "down"
+        if max_below > max_above:
+            return "up"
+        above_cnt = sum(1 for pos in positions if pos > mid_line)
+        below_cnt = sum(1 for pos in positions if pos < mid_line)
+        return "up" if below_cnt > above_cnt else "down"
+
+    for m_obj in part.getElementsByClass(stream.Measure):
+        for cl in m_obj.getElementsByClass(clef.Clef):
+            if isinstance(cl, clef.TrebleClef):
+                cur_mid = 34
+            elif isinstance(cl, clef.BassClef):
+                cur_mid = 22
+
+        beam_grp: list[note.Note | chord.Chord] = []
+        for el in m_obj.notesAndRests:
+            if not isinstance(el, (note.Note, chord.Chord)):
+                if beam_grp:
+                    d_str = _choose_dir(beam_grp, cur_mid)
+                    for b_el in beam_grp:
+                        b_el.stemDirection = d_str
+                    beam_grp = []
+                continue
+
+            if float(el.quarterLength) >= 4.0:
+                if beam_grp:
+                    d_str = _choose_dir(beam_grp, cur_mid)
+                    for b_el in beam_grp:
+                        b_el.stemDirection = d_str
+                    beam_grp = []
+                continue
+
+            b1 = el.beams.getByNumber(1) if el.beams and len(el.beams.beamsList) > 0 else None
+            b_type = b1.type if b1 is not None else None
+            if b_type == "start":
+                if beam_grp:
+                    d_str = _choose_dir(beam_grp, cur_mid)
+                    for b_el in beam_grp:
+                        b_el.stemDirection = d_str
+                beam_grp = [el]
+            elif b_type == "continue" and beam_grp:
+                beam_grp.append(el)
+            elif b_type == "stop" and beam_grp:
+                beam_grp.append(el)
+                d_str = _choose_dir(beam_grp, cur_mid)
+                for b_el in beam_grp:
+                    b_el.stemDirection = d_str
+                beam_grp = []
+            else:
+                if beam_grp:
+                    d_str = _choose_dir(beam_grp, cur_mid)
+                    for b_el in beam_grp:
+                        b_el.stemDirection = d_str
+                    beam_grp = []
+                el.stemDirection = _choose_dir([el], cur_mid)
+
+        if beam_grp:
+            d_str = _choose_dir(beam_grp, cur_mid)
+            for b_el in beam_grp:
+                b_el.stemDirection = d_str
+
+
 def _configure_concert_time_signature(ts_str: str) -> meter.TimeSignature:
     """Create a music21 TimeSignature with Elaine Gould concert beaming rules.
 
@@ -2437,9 +2530,10 @@ def draft_score_from_audio(
         rh_part.append(m_rh)
         lh_part.append(m_lh)
 
-    for p_beam in (rh_part, lh_part):
+    for p_beam, init_tr in ((rh_part, True), (lh_part, lh_initial_treble)):
         try:
-            p_beam.makeBeams(inPlace=True)
+            p_beam.makeBeams(inPlace=True, setStemDirections=False)
+            _apply_gould_stem_directions(p_beam, initial_is_treble=init_tr)
         except Exception:
             pass
 
