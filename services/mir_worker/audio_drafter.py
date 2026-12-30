@@ -2110,6 +2110,41 @@ def _configure_concert_time_signature(ts_str: str) -> meter.TimeSignature:
     return ts_obj
 
 
+def _trim_trailing_pedal_decay(
+    quantized: list[tuple[float, float, int, float]],
+    beats_per_bar: int,
+) -> tuple[list[tuple[float, float, int, float]], int]:
+    """Prevent final sustain-pedal decay tails from inventing phantom trailing bars of tied whole notes.
+
+    When a pianist holds the final note/chord with the sustain pedal down into silence (final fermata /
+    laissez vibrer), standard piano engraving closes cleanly at the end of the final struck measure rather
+    than appending 2-3 empty trailing bars of tied whole notes.
+    """
+    if not quantized:
+        return quantized, 1
+    last_onset_q = max(o for o, _, _, _ in quantized)
+    last_onset_bar = int(last_onset_q // beats_per_bar) + 1
+    bar_end_q = float(last_onset_bar * beats_per_bar)
+
+    # Allow 1 extra resolution bar only if the final attack starts on the very last beat of the bar
+    # (anacrusis/pickup) and genuinely sustains >= 2.5 beats across the barline.
+    local_last = last_onset_q - float((last_onset_bar - 1) * beats_per_bar)
+    max_tail_end = max(o + d for o, d, _, _ in quantized)
+    if local_last >= float(beats_per_bar) - 1.0 - 1e-4 and (max_tail_end - bar_end_q) >= 2.5:
+        cap_q = bar_end_q + float(beats_per_bar)
+        raw_measure_count = last_onset_bar + 1
+    else:
+        cap_q = bar_end_q
+        raw_measure_count = last_onset_bar
+
+    trimmed = [
+        (o, max(0.25, min(d, cap_q - o)), mv, vel)
+        for o, d, mv, vel in quantized
+        if o < cap_q - 1e-4
+    ]
+    return trimmed, max(1, raw_measure_count)
+
+
 def draft_score_from_audio(
     raw_bytes: bytes,
     filename: str,
@@ -2159,8 +2194,7 @@ def draft_score_from_audio(
     beat_sec = 60.0 / max(45.0, bpm)
     diagnostics[-1] = f"Estimated tempo {round(bpm)} BPM, meter {ts_str}, key {k_obj.name}."
 
-    max_q = max(o + d for o, d, _, _ in quantized)
-    raw_measure_count = max(1, int(math.ceil(max_q / beats_per_bar)))
+    quantized, raw_measure_count = _trim_trailing_pedal_decay(quantized, beats_per_bar)
     measure_count = min(200, raw_measure_count)
     if raw_measure_count > 200:
         diagnostics.append(

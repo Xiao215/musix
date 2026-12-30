@@ -706,3 +706,38 @@ def test_concert_engraving_standards() -> None:
     # Sounding MIDI pitches under 8va remain exact (no octave shift bug during playback/scoring)
     parsed = parse_score_bytes(draft.musicxml_bytes, "engraving_std.musicxml")
     assert max(n.midi for n in parsed.notes) >= 95
+
+    # 5. Acoustic silence hallucination filter & trailing pedal-decay bar cap
+    import numpy as np
+
+    from services.mir_worker.audio_drafter import _trim_trailing_pedal_decay
+    from services.mir_worker.neural_transcriber import _filter_silence_hallucinations
+
+    sr = 16000
+    t_arr = np.linspace(0.0, 4.0, 4 * sr, endpoint=False, dtype=np.float32)
+    sig = np.zeros_like(t_arr)
+    # Loud body (0..1.5s) setting p95 RMS ~ 0.14
+    sig[: int(1.5 * sr)] = 0.20 * np.sin(2.0 * np.pi * 440.0 * t_arr[: int(1.5 * sr)])
+    # Real quiet ppp final bell C7 (2093 Hz) at t=2.0s (~ -30 dB below body, sharp attack)
+    i_bell = int(2.0 * sr)
+    sig[i_bell : i_bell + int(0.4 * sr)] = 0.006 * np.sin(
+        2.0 * np.pi * 2093.0 * t_arr[: int(0.4 * sr)]
+    )
+    # Ultra-quiet smooth room floor (< -50 dB) from 2.6..4.0s (no struck key!)
+    sig[int(2.6 * sr) :] = 0.0002 * np.sin(2.0 * np.pi * 293.0 * t_arr[int(2.6 * sr) :])
+
+    cand_notes = [
+        PerformedNote(midi=69, onset_sec=0.2, offset_sec=1.0, velocity=85.0),
+        PerformedNote(midi=96, onset_sec=2.0, offset_sec=2.1, velocity=55.0),  # real C7 bell
+        PerformedNote(midi=91, onset_sec=2.9, offset_sec=2.96, velocity=42.0),  # ghost G6 in silence
+        PerformedNote(midi=91, onset_sec=3.3, offset_sec=3.36, velocity=36.0),  # ghost G6 in silence
+    ]
+    cleaned = _filter_silence_hallucinations(cand_notes, sig, sr)
+    assert [n.midi for n in cleaned] == [69, 96]
+
+    # Final pedal decay ringing 8 beats past beat 1 of bar 2 caps cleanly at bar 2 (no phantom bars 3-4)
+    trimmed_q, bar_cnt = _trim_trailing_pedal_decay(
+        [(0.0, 4.0, 60, 75.0), (4.0, 8.0, 96, 60.0)], beats_per_bar=4
+    )
+    assert bar_cnt == 2
+    assert trimmed_q[-1][1] == 4.0

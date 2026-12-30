@@ -73,6 +73,73 @@ def _get_transkun_model() -> tuple[Any, str] | None:
             return None
 
 
+def _filter_silence_hallucinations(
+    notes: list[PerformedNote],
+    mono_audio: np.ndarray,
+    sr: int,
+) -> list[PerformedNote]:
+    """Filter neural CRF ghost hallucinations occurring in ultra-quiet (< -38 dB) pedal-decay tails.
+
+    A physically struck piano key—even an ultra-soft ppp bell note—either sits above -38 dB relative
+    to the piece's active RMS (95th percentile) OR produces a clear broadband/fundamental onset transient
+    over the preceding 80 ms. Ghost notes emitted during silent decay tails fail both checks.
+    """
+    if not notes or sr <= 0 or len(mono_audio) < int(0.2 * sr):
+        return notes
+
+    hop = max(1, int(0.1 * sr))
+    n_frames = len(mono_audio) // hop
+    if n_frames < 2:
+        return notes
+    frames = mono_audio[: n_frames * hop].reshape(n_frames, hop)
+    p95_rms = float(np.percentile(np.sqrt(np.mean(frames**2, axis=1)), 95))
+    if p95_rms < 1e-6:
+        return notes
+
+    silence_rms_thresh = p95_rms * (10.0 ** (-38.0 / 20.0))
+    win = max(256, int(0.08 * sr))
+    hann = np.hanning(win).astype(np.float32)
+    freqs = np.fft.rfftfreq(win, 1.0 / sr)
+
+    def _band_peak(sig: np.ndarray, f0: float) -> float:
+        if len(sig) < win:
+            padded = np.zeros(win, dtype=np.float32)
+            padded[: len(sig)] = sig
+            sig = padded
+        spec = np.abs(np.fft.rfft(sig[:win] * hann))
+        mask = (freqs >= f0 * 0.94) & (freqs <= f0 * 1.06)
+        return float(np.max(spec[mask])) if np.any(mask) else 0.0
+
+    filtered: list[PerformedNote] = []
+    n_samples = len(mono_audio)
+    for n in notes:
+        i0 = max(0, min(n_samples - 1, int(round(n.onset_sec * sr))))
+        i1 = min(n_samples, i0 + win)
+        post = mono_audio[i0:i1]
+        if len(post) < 32:
+            continue
+        post_rms = float(np.sqrt(np.mean(post**2)))
+        if post_rms >= silence_rms_thresh:
+            filtered.append(n)
+            continue
+
+        # Below -38 dB: keep only if there is a genuine acoustic attack transient
+        pre = mono_audio[max(0, i0 - win) : i0]
+        pre_rms = float(np.sqrt(np.mean(pre**2))) if len(pre) >= 32 else 1e-9
+        rms_jump = post_rms / max(1e-9, pre_rms)
+        if rms_jump >= 1.8:
+            filtered.append(n)
+            continue
+
+        f0 = 440.0 * (2.0 ** ((n.midi - 69) / 12.0))
+        b_post = _band_peak(post, f0)
+        b_pre = _band_peak(pre, f0) if len(pre) >= 32 else 0.0
+        if b_post / max(1e-9, b_pre) >= 6.0 and b_post >= p95_rms * 0.5:
+            filtered.append(n)
+
+    return filtered or notes
+
+
 def transcribe_audio_neural(
     raw_bytes: bytes,
     filename: str = "audio.wav",
@@ -137,6 +204,8 @@ def transcribe_audio_neural(
             )
 
     notes.sort(key=lambda n: (n.onset_sec, n.midi))
+    mono_eval = arr[:, 0] if arr.ndim == 2 else arr
+    notes = _filter_silence_hallucinations(notes, mono_eval, target_fs)
     pedals.sort(key=lambda p: p.onset_sec)
     if not notes:
         return None
