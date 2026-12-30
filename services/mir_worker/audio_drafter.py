@@ -5,7 +5,9 @@ import math
 import statistics
 import xml.etree.ElementTree as ET
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from music21 import (
@@ -2167,10 +2169,18 @@ def draft_score_from_audio(
     title: str = "",
     composer: str = "",
     time_signature_hint: str | None = None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> AudioDraftResult:
     """Draft a clean, grand-staff canonical MusicXML score directly from solo piano audio or MIDI."""
     lower = filename.lower()
     diagnostics: list[str] = []
+
+    def _emit(payload: dict[str, Any]) -> None:
+        if on_progress is not None:
+            try:
+                on_progress(payload)
+            except Exception:
+                pass
 
     if lower.endswith((".mid", ".midi")):
         notes, pedals, duration_sec = transcribe_midi_bytes(raw_bytes)
@@ -2179,7 +2189,16 @@ def draft_score_from_audio(
             f"{'span' if len(pedals) == 1 else 'spans'}."
         )
     else:
-        neural_res = transcribe_audio_neural(raw_bytes, filename)
+        if on_progress is not None:
+            def _handle_chunk(chunk_info: dict[str, Any]) -> None:
+                _emit({"type": "chunk", **chunk_info})
+
+            try:
+                neural_res = transcribe_audio_neural(raw_bytes, filename, on_chunk=_handle_chunk)
+            except TypeError:
+                neural_res = transcribe_audio_neural(raw_bytes, filename)
+        else:
+            neural_res = transcribe_audio_neural(raw_bytes, filename)
         if neural_res is not None:
             notes, pedals, duration_sec, engine_label = neural_res
             diagnostics.append(
@@ -2196,6 +2215,7 @@ def draft_score_from_audio(
     if not notes:
         raise ValueError("No pitched piano notes were detected in the uploaded audio.")
 
+    _emit({"type": "stage", "stage": "analyzing", "label": "Detecting key, meter & beat grid...", "progress": 0.85})
     bpm, t0, tempo_segments = _build_tempo_segments(notes, pedals=pedals)
     beat_sec = 60.0 / bpm
     ts_str, beats_per_bar = _estimate_time_signature(
@@ -2212,6 +2232,19 @@ def draft_score_from_audio(
 
     quantized, raw_measure_count = _trim_trailing_pedal_decay(quantized, beats_per_bar)
     measure_count = min(200, raw_measure_count)
+    _emit(
+        {
+            "type": "stats",
+            "stage": "engraving",
+            "label": "Engraving grand-staff sheet...",
+            "progress": 0.92,
+            "estimatedKey": k_obj.name,
+            "estimatedBpm": round(bpm),
+            "estimatedTimeSignature": ts_str,
+            "measuresDrafted": measure_count,
+            "notesTotal": len(notes),
+        }
+    )
     if raw_measure_count > 200:
         diagnostics.append(
             f"Recording spanned {raw_measure_count} estimated measures; drafted the first 200 measures."

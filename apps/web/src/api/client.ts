@@ -560,21 +560,51 @@ export async function bindLocalSheetsToAccount(): Promise<{
   );
 }
 
+export type VideoDraftResponse = AudioDraftResponse & {
+  sourceVideo: {
+    title: string;
+    channel: string;
+    platform: string;
+    durationSec: number;
+  };
+};
+
+export interface LiveExtractionNote {
+  onsetSec: number;
+  durSec: number;
+  midi: number;
+  velocity: number;
+  arrivedAtMs: number;
+}
+
+export interface VideoExtractionProgressEvent {
+  type: "stage" | "metadata" | "chunk" | "stats" | "complete" | "error";
+  stage?: "downloading" | "transcribing" | "analyzing" | "engraving" | "saving" | "done";
+  label?: string;
+  progress?: number;
+  title?: string;
+  composer?: string;
+  platform?: string;
+  durationSec?: number;
+  chunkIndex?: number;
+  totalChunks?: number;
+  windowEndSec?: number;
+  totalNotesSoFar?: number;
+  notes?: [number, number, number, number][];
+  estimatedKey?: string;
+  estimatedBpm?: number;
+  estimatedTimeSignature?: string;
+  measuresDrafted?: number;
+  notesTotal?: number;
+  detail?: string;
+}
+
 export async function draftSheetFromVideo(params: {
   url: string;
   title?: string;
   composer?: string;
   timeSignatureHint?: string;
-}): Promise<
-  AudioDraftResponse & {
-    sourceVideo: {
-      title: string;
-      channel: string;
-      platform: string;
-      durationSec: number;
-    };
-  }
-> {
+}): Promise<VideoDraftResponse> {
   return parseJsonOrThrow(
     await fetch("/api/sheets/draft-from-video", {
       method: "POST",
@@ -582,6 +612,119 @@ export async function draftSheetFromVideo(params: {
       body: JSON.stringify(params),
     })
   );
+}
+
+/**
+ * Stream live video-to-sheet extraction over Server-Sent Events (SSE):
+ * emits real-time metadata, per-chunk decoded notes, musical analysis stats, and final saved edition.
+ */
+export async function draftSheetFromVideoStream(
+  params: {
+    url: string;
+    title?: string;
+    composer?: string;
+    timeSignatureHint?: string;
+  },
+  onEvent: (ev: VideoExtractionProgressEvent) => void,
+  signal?: AbortSignal
+): Promise<VideoDraftResponse> {
+  const res = await fetch("/api/sheets/draft-from-video-stream", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    },
+    body: JSON.stringify(params),
+    signal,
+  });
+
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const body = await res.json();
+      if (typeof body?.detail === "string" && body.detail) detail = body.detail;
+    } catch {
+      // ignore non-json error
+    }
+    throw new Error(detail);
+  }
+
+  const reader = res.body?.getReader();
+  if (!reader) {
+    throw new Error("Streaming response body is unavailable.");
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let completedResult: VideoDraftResponse | null = null;
+
+  const dispatchBlock = (rawBlock: string) => {
+    const lines = rawBlock.split(/\r?\n/);
+    let eventName = "message";
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length === 0) return;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(dataLines.join("\n"));
+    } catch {
+      return;
+    }
+    if (eventName === "error") {
+      const msg =
+        typeof parsed.detail === "string" && parsed.detail
+          ? parsed.detail
+          : "Video extraction failed.";
+      onEvent({ type: "error", detail: msg });
+      throw new Error(msg);
+    }
+    if (eventName === "complete") {
+      onEvent({
+        type: "complete",
+        stage: "done",
+        label: "Sheet engraved!",
+        progress: 1,
+      });
+      completedResult = parsed as unknown as VideoDraftResponse;
+      return;
+    }
+    if (
+      eventName === "stage" ||
+      eventName === "metadata" ||
+      eventName === "chunk" ||
+      eventName === "stats"
+    ) {
+      onEvent({
+        ...(parsed as unknown as VideoExtractionProgressEvent),
+        type: eventName,
+      });
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let splitIdx: number;
+    while ((splitIdx = buffer.indexOf("\n\n")) !== -1) {
+      const block = buffer.slice(0, splitIdx).trim();
+      buffer = buffer.slice(splitIdx + 2);
+      if (block) dispatchBlock(block);
+    }
+  }
+  const trailing = buffer.trim();
+  if (trailing) dispatchBlock(trailing);
+
+  if (!completedResult) {
+    throw new Error("Extraction stream ended before returning the engraved sheet.");
+  }
+  return completedResult;
 }
 
 export async function draftSheetFromAudio(params: {

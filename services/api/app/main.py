@@ -10,7 +10,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from music21 import converter
 from music21.musicxml import m21ToXml
 from pydantic import BaseModel, Field
@@ -2269,52 +2269,15 @@ class DraftFromVideoRequest(BaseModel):
     timeSignatureHint: str = ""
 
 
-@app.post("/api/sheets/draft-from-video")
-async def draft_sheet_from_video(req: DraftFromVideoRequest, request: Request):
-    """Extract piano audio from a YouTube or Bilibili video URL via yt-dlp and transcribe into grand-staff MusicXML."""
-    from services.mir_worker.audio_drafter import draft_score_from_audio
-    from services.mir_worker.sheet_metadata import normalize_sheet_metadata_with_ai
-    from services.mir_worker.video_extractor import extract_video_piano_audio
-
-    try:
-        extracted = await asyncio.to_thread(extract_video_piano_audio, req.url)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    if req.title.strip() and req.composer.strip():
-        eff_title = req.title.strip()
-        eff_composer = req.composer.strip()
-    else:
-        meta = await normalize_sheet_metadata_with_ai(
-            raw_title=req.title.strip() or extracted.title,
-            channel=extracted.channel,
-            platform=extracted.platform,
-        )
-        eff_title = req.title.strip() or meta.title
-        eff_composer = req.composer.strip() or meta.credit_line
-
-    def _draft_extracted():
-        draft = draft_score_from_audio(
-            extracted.wav_bytes,
-            f"{extracted.platform}.wav",
-            title=eff_title,
-            composer=eff_composer,
-            time_signature_hint=req.timeSignatureHint.strip() or None,
-        )
-        parsed = parse_score_bytes(draft.musicxml_bytes, f"{eff_title}.musicxml")
-        return draft, parsed
-
-    try:
-        draft, parsed = await asyncio.to_thread(_draft_extracted)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except _DECODE_ERRORS as exc:
-        raise HTTPException(
-            status_code=422, detail=f"Could not transcribe extracted video audio: {exc}"
-        ) from exc
-
+async def _persist_video_draft_result(
+    *,
+    request: Request,
+    extracted,
+    eff_title: str,
+    eff_composer: str,
+    draft,
+    parsed,
+) -> dict:
     work_id = f"work-{uuid.uuid4().hex[:10]}"
     edition_id = f"ed-{uuid.uuid4().hex[:10]}"
     xml_key = f"sheets/{work_id}/{edition_id}/canonical.musicxml"
@@ -2394,6 +2357,233 @@ async def draft_sheet_from_video(req: DraftFromVideoRequest, request: Request):
             "quality": draft.quality_report,
         },
     }
+
+
+@app.post("/api/sheets/draft-from-video")
+async def draft_sheet_from_video(req: DraftFromVideoRequest, request: Request):
+    """Extract piano audio from a YouTube or Bilibili video URL via yt-dlp and transcribe into grand-staff MusicXML."""
+    from services.mir_worker.audio_drafter import draft_score_from_audio
+    from services.mir_worker.sheet_metadata import normalize_sheet_metadata_with_ai
+    from services.mir_worker.video_extractor import extract_video_piano_audio
+
+    try:
+        extracted = await asyncio.to_thread(extract_video_piano_audio, req.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    if req.title.strip() and req.composer.strip():
+        eff_title = req.title.strip()
+        eff_composer = req.composer.strip()
+    else:
+        meta = await normalize_sheet_metadata_with_ai(
+            raw_title=req.title.strip() or extracted.title,
+            channel=extracted.channel,
+            platform=extracted.platform,
+        )
+        eff_title = req.title.strip() or meta.title
+        eff_composer = req.composer.strip() or meta.credit_line
+
+    def _draft_extracted():
+        draft = draft_score_from_audio(
+            extracted.wav_bytes,
+            f"{extracted.platform}.wav",
+            title=eff_title,
+            composer=eff_composer,
+            time_signature_hint=req.timeSignatureHint.strip() or None,
+        )
+        parsed = parse_score_bytes(draft.musicxml_bytes, f"{eff_title}.musicxml")
+        return draft, parsed
+
+    try:
+        draft, parsed = await asyncio.to_thread(_draft_extracted)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except _DECODE_ERRORS as exc:
+        raise HTTPException(
+            status_code=422, detail=f"Could not transcribe extracted video audio: {exc}"
+        ) from exc
+
+    return await _persist_video_draft_result(
+        request=request,
+        extracted=extracted,
+        eff_title=eff_title,
+        eff_composer=eff_composer,
+        draft=draft,
+        parsed=parsed,
+    )
+
+
+def _format_sse(event: str, payload: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+@app.post("/api/sheets/draft-from-video-stream")
+async def draft_sheet_from_video_stream(req: DraftFromVideoRequest, request: Request):
+    """Stream real-time video audio extraction, chunk-by-chunk neural note transcription, and engraving over SSE."""
+    from services.mir_worker.audio_drafter import draft_score_from_audio
+    from services.mir_worker.sheet_metadata import normalize_sheet_metadata_with_ai
+    from services.mir_worker.video_extractor import extract_video_piano_audio
+
+    async def _event_stream():
+        queue: asyncio.Queue[tuple[str, dict] | None] = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+
+        def _push_sync(ev: str, data: dict) -> None:
+            loop.call_soon_threadsafe(queue.put_nowait, (ev, data))
+
+        async def _run_pipeline() -> None:
+            try:
+                await queue.put(
+                    (
+                        "stage",
+                        {
+                            "stage": "downloading",
+                            "label": "Fetching piano audio from video...",
+                            "progress": 0.05,
+                        },
+                    )
+                )
+                extracted = await asyncio.to_thread(extract_video_piano_audio, req.url)
+
+                if req.title.strip() and req.composer.strip():
+                    eff_title = req.title.strip()
+                    eff_composer = req.composer.strip()
+                else:
+                    meta = await normalize_sheet_metadata_with_ai(
+                        raw_title=req.title.strip() or extracted.title,
+                        channel=extracted.channel,
+                        platform=extracted.platform,
+                    )
+                    eff_title = req.title.strip() or meta.title
+                    eff_composer = req.composer.strip() or meta.credit_line
+
+                await queue.put(
+                    (
+                        "metadata",
+                        {
+                            "stage": "transcribing",
+                            "label": "Listening & transcribing piano notes...",
+                            "progress": 0.14,
+                            "title": eff_title,
+                            "composer": eff_composer,
+                            "platform": extracted.platform,
+                            "durationSec": round(float(extracted.duration_sec), 2),
+                        },
+                    )
+                )
+
+                def _on_progress(info: dict) -> None:
+                    ev_type = str(info.get("type") or "stage")
+                    if ev_type == "chunk":
+                        raw_p = float(info.get("progress", 0.0))
+                        overall_p = round(0.14 + raw_p * 0.70, 4)
+                        _push_sync(
+                            "chunk",
+                            {
+                                "stage": "transcribing",
+                                "label": "Listening & transcribing piano notes...",
+                                "progress": overall_p,
+                                "chunkIndex": info.get("chunkIndex"),
+                                "totalChunks": info.get("totalChunks"),
+                                "windowEndSec": info.get("windowEndSec"),
+                                "durationSec": info.get("durationSec"),
+                                "totalNotesSoFar": info.get("totalNotesSoFar"),
+                                "notes": info.get("notes") or [],
+                            },
+                        )
+                    elif ev_type == "stats":
+                        _push_sync(
+                            "stats",
+                            {
+                                "stage": "engraving",
+                                "label": info.get("label") or "Engraving grand-staff sheet...",
+                                "progress": float(info.get("progress", 0.92)),
+                                "estimatedKey": info.get("estimatedKey"),
+                                "estimatedBpm": info.get("estimatedBpm"),
+                                "estimatedTimeSignature": info.get("estimatedTimeSignature"),
+                                "measuresDrafted": info.get("measuresDrafted"),
+                                "notesTotal": info.get("notesTotal"),
+                            },
+                        )
+                    else:
+                        _push_sync(
+                            "stage",
+                            {
+                                "stage": info.get("stage") or "analyzing",
+                                "label": info.get("label") or "Analyzing harmony & rhythm...",
+                                "progress": float(info.get("progress", 0.85)),
+                            },
+                        )
+
+                def _draft_extracted():
+                    draft = draft_score_from_audio(
+                        extracted.wav_bytes,
+                        f"{extracted.platform}.wav",
+                        title=eff_title,
+                        composer=eff_composer,
+                        time_signature_hint=req.timeSignatureHint.strip() or None,
+                        on_progress=_on_progress,
+                    )
+                    parsed = parse_score_bytes(draft.musicxml_bytes, f"{eff_title}.musicxml")
+                    return draft, parsed
+
+                draft, parsed = await asyncio.to_thread(_draft_extracted)
+                await queue.put(
+                    (
+                        "stage",
+                        {
+                            "stage": "saving",
+                            "label": "Saving engraved sheet to vault...",
+                            "progress": 0.97,
+                        },
+                    )
+                )
+                result = await _persist_video_draft_result(
+                    request=request,
+                    extracted=extracted,
+                    eff_title=eff_title,
+                    eff_composer=eff_composer,
+                    draft=draft,
+                    parsed=parsed,
+                )
+                await queue.put(("complete", {"progress": 1.0, **result}))
+            except ValueError as exc:
+                await queue.put(("error", {"detail": str(exc), "status": 400}))
+            except RuntimeError as exc:
+                await queue.put(("error", {"detail": str(exc), "status": 502}))
+            except Exception as exc:
+                await queue.put(
+                    ("error", {"detail": f"Could not extract sheet from video: {exc}", "status": 422})
+                )
+            finally:
+                await queue.put(None)
+
+        worker = asyncio.create_task(_run_pipeline())
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                if await request.is_disconnected():
+                    worker.cancel()
+                    break
+                ev_name, payload = item
+                yield _format_sse(ev_name, payload)
+        finally:
+            if not worker.done():
+                worker.cancel()
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 _CATALOG_PREVIEW_CACHE: dict[str, dict] = {}

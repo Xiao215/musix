@@ -16,7 +16,7 @@ import type { OpenCatalogItem, SheetTag, WorkWithEditions } from "@musix/music-c
 import {
   bindLocalSheetsToAccount,
   draftSheetFromAudio,
-  draftSheetFromVideo,
+  draftSheetFromVideoStream,
   importCatalogEntry,
   importScoreFromUrl,
   logoutAuth,
@@ -24,9 +24,11 @@ import {
   searchOpenCatalog,
   uploadSheetFile,
   type AuthStatus,
+  type LiveExtractionNote,
 } from "../api/client";
 import { tagChipStyle } from "../utils/tagColors";
 import { CatalogPreviewModal } from "./CatalogPreviewModal";
+import { LiveExtractionCard, type LiveExtractionState } from "./LiveExtractionCard";
 import { SheetThumbnail } from "./SheetThumbnail";
 
 type ImportTab = "catalog" | "video_audio" | "upload";
@@ -79,6 +81,10 @@ export function SheetStudioView({
   const [omniLink, setOmniLink] = useState("");
   const [omniBusy, setOmniBusy] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  const [liveExtraction, setLiveExtraction] = useState<LiveExtractionState | null>(null);
+  const [liveNotesVersion, setLiveNotesVersion] = useState(0);
+  const liveNotesRef = useRef<LiveExtractionNote[]>([]);
+  const extractAbortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [catalogQuery, setCatalogQuery] = useState("");
@@ -162,6 +168,14 @@ export function SheetStudioView({
     }
   };
 
+  const handleCancelExtraction = () => {
+    extractAbortRef.current?.abort();
+    extractAbortRef.current = null;
+    liveNotesRef.current = [];
+    setLiveExtraction(null);
+    setOmniBusy(null);
+  };
+
   const handleSubmitOmniLink = async () => {
     const clean = omniLink.trim();
     if (!clean || omniBusy) return;
@@ -170,10 +184,130 @@ export function SheetStudioView({
     setOmniBusy(isVideo ? "Extracting from video..." : "Importing URL...");
     try {
       if (isVideo) {
-        const res = await draftSheetFromVideo({ url: clean });
+        const controller = new AbortController();
+        extractAbortRef.current = controller;
+        liveNotesRef.current = [];
+        setLiveNotesVersion(0);
+        setLiveExtraction({
+          stage: "downloading",
+          label: "Fetching piano audio from video...",
+          progress: 0.04,
+          title: "",
+          composer: "",
+          platform: "",
+          durationSec: 0,
+          windowEndSec: 0,
+          totalNotes: 0,
+          estimatedKey: null,
+          estimatedBpm: null,
+          estimatedTimeSignature: null,
+          measuresDrafted: null,
+        });
+
+        const res = await draftSheetFromVideoStream(
+          { url: clean },
+          (ev) => {
+            if (ev.type === "metadata") {
+              setLiveExtraction((prev) => ({
+                ...(prev ?? {
+                  stage: "transcribing",
+                  label: "Listening & transcribing piano notes...",
+                  progress: 0.14,
+                  title: "",
+                  composer: "",
+                  platform: "",
+                  durationSec: 0,
+                  windowEndSec: 0,
+                  totalNotes: 0,
+                  estimatedKey: null,
+                  estimatedBpm: null,
+                  estimatedTimeSignature: null,
+                  measuresDrafted: null,
+                }),
+                stage: ev.stage ?? "transcribing",
+                label: ev.label ?? "Listening & transcribing piano notes...",
+                progress: ev.progress ?? 0.14,
+                title: ev.title ?? "",
+                composer: ev.composer ?? "",
+                platform: ev.platform ?? "",
+                durationSec: ev.durationSec ?? 0,
+              }));
+            } else if (ev.type === "chunk") {
+              const arrivedAtMs = performance.now();
+              if (ev.notes && ev.notes.length > 0) {
+                for (const [onsetSec, durSec, midi, velocity] of ev.notes) {
+                  liveNotesRef.current.push({
+                    onsetSec,
+                    durSec,
+                    midi,
+                    velocity,
+                    arrivedAtMs,
+                  });
+                }
+                setLiveNotesVersion((v) => v + 1);
+              }
+              setLiveExtraction((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      stage: "transcribing",
+                      label: ev.label ?? prev.label,
+                      progress: ev.progress ?? prev.progress,
+                      windowEndSec: ev.windowEndSec ?? prev.windowEndSec,
+                      durationSec: ev.durationSec ?? prev.durationSec,
+                      totalNotes: ev.totalNotesSoFar ?? liveNotesRef.current.length,
+                    }
+                  : prev
+              );
+            } else if (ev.type === "stats") {
+              setLiveExtraction((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      stage: ev.stage ?? "engraving",
+                      label: ev.label ?? "Engraving grand-staff sheet...",
+                      progress: ev.progress ?? 0.92,
+                      estimatedKey: ev.estimatedKey ?? prev.estimatedKey,
+                      estimatedBpm: ev.estimatedBpm ?? prev.estimatedBpm,
+                      estimatedTimeSignature:
+                        ev.estimatedTimeSignature ?? prev.estimatedTimeSignature,
+                      measuresDrafted: ev.measuresDrafted ?? prev.measuresDrafted,
+                      totalNotes: ev.notesTotal ?? prev.totalNotes,
+                    }
+                  : prev
+              );
+            } else if (ev.type === "stage") {
+              setLiveExtraction((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      stage: ev.stage ?? prev.stage,
+                      label: ev.label ?? prev.label,
+                      progress: ev.progress ?? prev.progress,
+                    }
+                  : prev
+              );
+            } else if (ev.type === "complete") {
+              setLiveExtraction((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      stage: "done",
+                      label: "Engraved! Opening sheet...",
+                      progress: 1,
+                    }
+                  : prev
+              );
+            }
+          },
+          controller.signal
+        );
+
         setOmniLink("");
         const edId = res.work.editions[res.work.editions.length - 1]?.id ?? res.work.editions[0]?.id ?? "";
         await onRefreshWorks(res.work.id, edId);
+        setLiveExtraction(null);
+        liveNotesRef.current = [];
         if (edId) onOpenSheet(res.work, edId);
       } else {
         const res = await importScoreFromUrl({ url: clean });
@@ -183,8 +317,14 @@ export function SheetStudioView({
         if (edId) onOpenSheet(res.work, edId);
       }
     } catch (err) {
-      setImportError(err instanceof Error ? err.message : "Import failed.");
+      if (err instanceof DOMException && err.name === "AbortError") {
+        // User cancelled cleanly
+      } else {
+        setImportError(err instanceof Error ? err.message : "Import failed.");
+      }
+      setLiveExtraction(null);
     } finally {
+      extractAbortRef.current = null;
       setOmniBusy(null);
     }
   };
@@ -344,6 +484,15 @@ export function SheetStudioView({
             <span>{omniBusy ?? "Upload file"}</span>
           </button>
         </div>
+
+        {liveExtraction && (
+          <LiveExtractionCard
+            state={liveExtraction}
+            notesRef={liveNotesRef}
+            notesVersion={liveNotesVersion}
+            onCancel={handleCancelExtraction}
+          />
+        )}
 
         {importError && (
           <div className="alert-banner error">

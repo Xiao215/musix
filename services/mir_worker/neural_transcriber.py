@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import importlib.resources
+import inspect
+import math
 import os
 import threading
 import warnings
+from collections import defaultdict
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -140,9 +144,126 @@ def _filter_silence_hallucinations(
     return filtered or notes
 
 
+def _transcribe_model_with_progress(
+    model: Any,
+    x: Any,
+    duration_sec: float,
+    on_chunk: Callable[[dict[str, Any]], None] | None,
+) -> list[Any]:
+    """Run TransKun chunk-by-chunk with exact merge parity while emitting live per-chunk note updates."""
+    if on_chunk is None:
+        return list(model.transcribe(x, discardSecondHalf=False) or [])
+
+    import torch.nn.functional as F
+
+    mod = inspect.getmodule(type(model))
+    make_frame = getattr(mod, "makeFrame", None)
+    resolve_overlapping = getattr(mod, "resolveOverlapping", None)
+    if make_frame is None or resolve_overlapping is None:
+        return list(model.transcribe(x, discardSecondHalf=False) or [])
+
+    step_in_sec = float(model.segmentHopSizeInSecond)
+    seg_in_sec = float(model.segmentSizeInSecond)
+    fs = int(model.fs)
+    hop_size = int(model.hopSize)
+    win_size = int(model.windowSize)
+
+    x_t = x.transpose(-1, -2)
+    pad_time_begin = seg_in_sec - step_in_sec
+    x_pad = F.pad(x_t, (math.ceil(pad_time_begin * fs), math.ceil(fs * pad_time_begin)))
+    n_sample = int(x_pad.shape[-1])
+
+    events_by_type: dict[int, list[Any]] = defaultdict(list)
+    start_frame_idx = math.floor(pad_time_begin * fs / hop_size)
+    start_pos = [start_frame_idx] * len(model.targetMIDIPitch)
+
+    step_size = math.ceil(step_in_sec * fs / hop_size) * hop_size
+    segment_size = math.ceil(seg_in_sec * fs)
+    chunk_starts = list(range(0, n_sample, step_size))
+    total_chunks = max(1, len(chunk_starts))
+    last_frame_idx = round(segment_size / hop_size)
+    emitted_count = 0
+
+    for chunk_idx, i in enumerate(chunk_starts):
+        j = min(i + segment_size, n_sample)
+        begin_time = i / fs - pad_time_begin
+
+        cur_slice = x_pad[:, i:j]
+        if cur_slice.shape[-1] < segment_size:
+            cur_slice = F.pad(cur_slice, (0, segment_size - cur_slice.shape[-1]))
+
+        cur_frames = make_frame(cur_slice, hop_size, win_size)
+        cur_events_batch, last_p = model.transcribeFrames(
+            cur_frames.unsqueeze(0),
+            forcedStartPos=start_pos,
+            velocityCriteron="hamming",
+            onsetBound=None,
+            lastFrameIdx=last_frame_idx,
+        )
+        cur_events = cur_events_batch[0]
+
+        start_pos = [max(k - int(step_size / hop_size), 0) for k in last_p]
+
+        chunk_live_notes: list[list[float | int]] = []
+        for e in cur_events:
+            e.start = max(float(e.start) + begin_time, 0.0)
+            e.end = max(float(e.end) + begin_time, e.start)
+
+            merged = False
+            if len(events_by_type[e.pitch]) > 0:
+                last_e = events_by_type[e.pitch][-1]
+                if e.start < last_e.end:
+                    if e.hasOnset:
+                        events_by_type[e.pitch][-1] = e
+                    else:
+                        events_by_type[e.pitch][-1].hasOffset = e.hasOffset
+                        events_by_type[e.pitch][-1].end = max(e.end, last_e.end)
+                    merged = True
+
+            if not merged and e.hasOnset:
+                events_by_type[e.pitch].append(e)
+                p_int = int(getattr(e, "pitch", -999))
+                vel = max(12.0, min(127.0, float(getattr(e, "velocity", 64.0))))
+                if 21 <= p_int <= 108 and not (vel <= 16.0 and (e.end - e.start) < 0.08):
+                    chunk_live_notes.append(
+                        [
+                            round(e.start, 3),
+                            round(max(0.05, min(6.0, e.end - e.start)), 3),
+                            p_int,
+                            round(vel, 1),
+                        ]
+                    )
+
+        emitted_count += len(chunk_live_notes)
+        latest_note_t = max((float(n[0]) for n in chunk_live_notes), default=0.0)
+        win_end = min(duration_sec, max(latest_note_t, begin_time + seg_in_sec))
+        try:
+            on_chunk(
+                {
+                    "chunkIndex": chunk_idx + 1,
+                    "totalChunks": total_chunks,
+                    "progress": round(min(0.99, (chunk_idx + 1) / total_chunks), 4),
+                    "windowEndSec": round(win_end, 2),
+                    "durationSec": round(duration_sec, 2),
+                    "totalNotesSoFar": emitted_count,
+                    "notes": chunk_live_notes,
+                }
+            )
+        except Exception:
+            pass
+
+    for ev_list in events_by_type.values():
+        if len(ev_list) > 0:
+            ev_list[-1].hasOffset = True
+
+    events_all = [n for ev_list in events_by_type.values() for n in ev_list if n.hasOffset]
+    return list(resolve_overlapping(events_all))
+
+
 def transcribe_audio_neural(
     raw_bytes: bytes,
     filename: str = "audio.wav",
+    on_chunk: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[list[PerformedNote], list[PerformedPedal], float, str] | None:
     """Transcribe real solo piano audio with TransKun v2 (97%+ MAESTRO F1 + exact sustain pedals).
 
@@ -176,7 +297,7 @@ def transcribe_audio_neural(
     with _MODEL_LOCK, torch.no_grad(), warnings.catch_warnings():
         warnings.simplefilter("ignore")
         x = torch.from_numpy(arr).to(device)
-        raw_events = model.transcribe(x, discardSecondHalf=False)
+        raw_events = _transcribe_model_with_progress(model, x, duration_sec, on_chunk)
 
     notes: list[PerformedNote] = []
     pedals: list[PerformedPedal] = []

@@ -941,6 +941,91 @@ async def test_catalog_preview_endpoint_returns_musicxml_and_notes(agent_api_cli
     assert r_404.status_code == 404
 
 
+@pytest.mark.asyncio
+async def test_video_draft_sse_stream_emits_live_chunks_and_saves_sheet(agent_api_client):
+    from services.mir_worker.models import PerformedNote
+    from services.mir_worker.video_extractor import ExtractedVideoAudio
+
+    mock_extracted = ExtractedVideoAudio(
+        wav_bytes=b"RIFF0000WAVEfmt ",
+        title="Nocturne Test",
+        channel="Solo Pianist",
+        platform="bilibili",
+        duration_sec=8.0,
+    )
+    mock_notes = [
+        PerformedNote(midi=60 + (i % 5) * 2, onset_sec=i * 0.5 + 0.1, offset_sec=i * 0.5 + 0.45, velocity=78.0)
+        for i in range(12)
+    ]
+
+    def fake_neural(_raw, _fn, on_chunk=None):
+        if on_chunk is not None:
+            on_chunk(
+                {
+                    "chunkIndex": 1,
+                    "totalChunks": 2,
+                    "progress": 0.5,
+                    "windowEndSec": 4.0,
+                    "durationSec": 8.0,
+                    "totalNotesSoFar": 6,
+                    "notes": [[0.1, 0.35, 60, 78.0], [0.6, 0.35, 62, 78.0]],
+                }
+            )
+            on_chunk(
+                {
+                    "chunkIndex": 2,
+                    "totalChunks": 2,
+                    "progress": 0.99,
+                    "windowEndSec": 8.0,
+                    "durationSec": 8.0,
+                    "totalNotesSoFar": 12,
+                    "notes": [[4.1, 0.35, 64, 78.0]],
+                }
+            )
+        return mock_notes, [], 8.0, "MockTransKun"
+
+    with (
+        patch("services.mir_worker.video_extractor.extract_video_piano_audio", return_value=mock_extracted),
+        patch("services.mir_worker.audio_drafter.transcribe_audio_neural", side_effect=fake_neural),
+    ):
+        res = await agent_api_client.post(
+            "/api/sheets/draft-from-video-stream",
+            json={
+                "url": "https://www.bilibili.com/video/BV1xx411c7mD",
+                "title": "Nocturne Test",
+                "composer": "Solo Pianist",
+            },
+        )
+    assert res.status_code == 200
+    assert "text/event-stream" in res.headers.get("content-type", "")
+
+    events: list[tuple[str, dict]] = []
+    for block in res.text.strip().split("\n\n"):
+        ev_name = ""
+        data_str = ""
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                ev_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_str = line[5:].strip()
+        if ev_name and data_str:
+            events.append((ev_name, json.loads(data_str)))
+
+    names = [e[0] for e in events]
+    assert "stage" in names
+    assert "metadata" in names
+    assert names.count("chunk") == 2
+    assert "stats" in names
+    assert names[-1] == "complete"
+
+    chunk_events = [d for n, d in events if n == "chunk"]
+    assert len(chunk_events[0]["notes"]) == 2
+    complete_payload = events[-1][1]
+    assert complete_payload["work"]["title"] == "Nocturne Test"
+    assert complete_payload["edition"]["sourceType"] == "video_draft"
+
+
+
 
 
 
