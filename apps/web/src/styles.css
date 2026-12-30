@@ -32,12 +32,12 @@
   --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 
-  /* Crisp Architectural Geometry */
-  --radius-sm: 5px;
-  --radius-md: 7px;
-  --radius-lg: 10px;
-  --shadow-subtle: 0 1px 2px rgba(17, 22, 29, 0.045), 0 4px 12px rgba(17, 22, 29, 0.03);
-  --shadow-folio: 0 1px 2px rgba(17, 22, 29, 0.06), 0 6px 18px rgba(17, 22, 29, 0.055);
+  /* Soft Refined Geometry */
+  --radius-sm: 7px;
+  --radius-md: 10px;
+  --radius-lg: 13px;
+  --shadow-subtle: 0 1px 2px rgba(17, 22, 29, 0.045), 0 6px 18px rgba(17, 22, 29, 0.035);
+  --shadow-folio: 0 1px 2px rgba(17, 22, 29, 0.05), 0 8px 22px rgba(17, 22, 29, 0.05);
   --shadow-modal: 0 18px 48px rgba(17, 22, 29, 0.14), 0 2px 8px rgba(17, 22, 29, 0.05);
 }
 
@@ -2948,44 +2948,42 @@ textarea:focus-visible {
   white-space: nowrap;
 }
 
-/* Editorial Folio Bookplate Grid (Sheets as Printed Editions, Not SaaS Cards) */
+/* Sheet Library Grid — Soft Enclosed Sheet Cards */
 .sheet-vault-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(264px, 100%), 1fr));
-  gap: 30px 24px;
+  gap: 20px;
 }
 
 .sheet-card {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 11px;
-  background: transparent;
+  border-radius: 12px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-subtle);
+  overflow: hidden;
   cursor: pointer;
+  transition: transform 150ms ease, box-shadow 150ms ease, border-color 150ms ease;
+}
+
+.sheet-card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(29, 60, 99, 0.24);
+  box-shadow: 0 8px 24px rgba(17, 22, 29, 0.075), 0 1px 3px rgba(17, 22, 29, 0.04);
 }
 
 .sheet-card:focus-visible {
-  outline: none;
-}
-
-.sheet-card:focus-visible .sheet-folio-frame {
   outline: 2px solid var(--accent-ink);
   outline-offset: 2px;
 }
 
 .sheet-folio-frame {
   position: relative;
-  border-radius: 3px;
-  border: 1px solid rgba(17, 22, 29, 0.12);
+  border-bottom: 1px solid var(--border-hairline);
   background: var(--bg-paper);
-  box-shadow: var(--shadow-folio);
   overflow: hidden;
-  transition: border-color 140ms ease, box-shadow 140ms ease;
-}
-
-.sheet-card:hover .sheet-folio-frame {
-  border-color: rgba(29, 60, 99, 0.45);
-  box-shadow: 0 2px 5px rgba(17, 22, 29, 0.08), 0 10px 24px rgba(29, 60, 99, 0.08);
 }
 
 .sheet-card-delete {
@@ -2993,9 +2991,9 @@ textarea:focus-visible {
   top: 8px;
   right: 8px;
   z-index: 4;
-  width: 26px;
-  height: 26px;
-  border-radius: var(--radius-sm);
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
   border: 1px solid var(--border-hairline);
   background: rgba(255, 255, 255, 0.94);
   color: var(--ink-muted);
@@ -3098,10 +3096,10 @@ textarea:focus-visible {
 }
 
 .sheet-card-footer {
-  padding: 0 2px;
+  padding: 13px 15px 15px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 
 .sheet-card-title {
@@ -3402,8 +3400,8 @@ textarea:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 4px 9px;
-  border-radius: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
   border: 1px solid var(--border-hairline);
   background: transparent;
   color: var(--ink-secondary);
@@ -3659,13 +3657,15 @@ textarea:focus-visible {
   padding: 14px 15px;
   background: var(--bg-surface);
   border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   cursor: pointer;
-  transition: border-color 130ms ease, background 130ms ease;
+  transition: border-color 130ms ease, box-shadow 130ms ease, transform 130ms ease;
 }
 
 .catalog-card:hover {
-  border-color: rgba(29, 60, 99, 0.36);
+  border-color: rgba(29, 60, 99, 0.28);
+  box-shadow: var(--shadow-subtle);
+  transform: translateY(-1px);
 }
 
 .catalog-card:focus-visible {
