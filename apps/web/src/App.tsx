@@ -230,10 +230,6 @@ export function App() {
   const [previewRevision, setPreviewRevision] = useState(0);
   const [studioNotice, setStudioNotice] = useState<string | null>(null);
 
-  const adjustScoreZoom = useCallback((delta: number) => {
-    setScoreZoom((prev) => Math.max(0.55, Math.min(1.5, Math.round((prev + delta) * 100) / 100)));
-  }, []);
-
   const musicXml =
     loadedXml && activeEdition && loadedXml.editionId === activeEdition.id
       ? loadedXml.xml
@@ -1120,8 +1116,6 @@ export function App() {
         setAudioSourceMode(mode);
         resetAudioTransport();
       }}
-      zoom={scoreZoom}
-      onAdjustZoom={adjustScoreZoom}
       fullscreen={scoreFullscreen}
       onToggleFullscreen={() => setScoreFullscreen((v) => !v)}
     />

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Loader2, Maximize2, Minimize2, Pause, Play, ZoomIn, ZoomOut } from "lucide-react";
+import { Loader2, Maximize2, Minimize2, Pause, Play } from "lucide-react";
 
 function formatClock(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -22,9 +22,7 @@ interface ScorePlaybackBarProps {
   showTakeToggle?: boolean;
   isTakeAudioActive?: boolean;
   onSwitchAudioSource?: (mode: "take" | "reference") => void;
-  // Zoom & Full Screen controls integrated cleanly on the right
-  zoom: number;
-  onAdjustZoom: (delta: number) => void;
+  // Optional Full Screen control on the right
   fullscreen?: boolean;
   onToggleFullscreen?: () => void;
 }
@@ -42,8 +40,6 @@ export function ScorePlaybackBar({
   showTakeToggle = false,
   isTakeAudioActive = false,
   onSwitchAudioSource,
-  zoom,
-  onAdjustZoom,
   fullscreen = false,
   onToggleFullscreen,
 }: ScorePlaybackBarProps) {
@@ -198,34 +194,6 @@ export function ScorePlaybackBar({
               {rate === 1.0 ? "1x" : `${rate}x`}
             </button>
           ))}
-        </div>
-
-        <div className="score-top-divider" aria-hidden="true" />
-
-        <div className="zoom-inline-group">
-          <button
-            type="button"
-            className="btn btn-ghost btn-icon"
-            style={{ width: 28, height: 28 }}
-            onClick={() => onAdjustZoom(-0.1)}
-            aria-label="Zoom out"
-            title="Zoom out"
-          >
-            <ZoomOut size={14} />
-          </button>
-          <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)", minWidth: 34, textAlign: "center" }}>
-            {Math.round(zoom * 100)}%
-          </span>
-          <button
-            type="button"
-            className="btn btn-ghost btn-icon"
-            style={{ width: 28, height: 28 }}
-            onClick={() => onAdjustZoom(0.1)}
-            aria-label="Zoom in"
-            title="Zoom in"
-          >
-            <ZoomIn size={14} />
-          </button>
         </div>
 
         {onToggleFullscreen && (
