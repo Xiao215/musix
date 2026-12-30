@@ -410,9 +410,12 @@ def test_audio_drafter_compound_durations_rubato_dp_and_pedal_brackets():
         clef_draft = draft_score_from_audio(b"mock", "clef_switch.wav", title="Clef Test")
     finally:
         ad_mod.transcribe_audio_neural = orig_neural
+    clef_root = ET.fromstring(clef_draft.musicxml_bytes)
+    assert len(clef_root.findall("part")) == 1
+    assert clef_root.findtext(".//attributes/staves") == "2"
     lh_clefs = [
         el.findtext("sign")
-        for el in ET.fromstring(clef_draft.musicxml_bytes).findall("part")[-1].findall(".//clef")
+        for el in clef_root.findall(".//clef[@number='2']")
     ]
     assert lh_clefs[0] == "G"
     assert "F" in lh_clefs[1:]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import math
 import statistics
 import xml.etree.ElementTree as ET
@@ -1289,7 +1290,8 @@ def _inject_musicxml_pedals(
     parts = root.findall("part")
     if not parts:
         return xml_bytes
-    lh_part = parts[-1]  # Left hand / bass staff part
+    lh_part = parts[-1]  # Left hand / bass staff part (or single 2-staff grand-staff Piano part)
+    is_two_staff = (lh_part.findtext(".//attributes/staves") or "").strip() == "2"
 
     # First scan each LH measure's non-chord note onset positions so pedal starts/stops never create
     # zero-width stubs on whole-note measures or dangle after the last note of a bar.
@@ -1312,8 +1314,23 @@ def _inject_musicxml_pedals(
         onsets: list[float] = []
         for ch in m_el:
             tag = ch.tag.split("}")[-1]
-            if tag == "note" and ch.find("chord") is None:
-                onsets.append(round(cur_q * 4.0) / 4.0)
+            if tag == "backup":
+                dur_el = ch.find("duration")
+                if dur_el is not None and dur_el.text:
+                    try:
+                        cur_q = max(0.0, cur_q - float(dur_el.text) / divisions_scan)
+                    except ValueError:
+                        pass
+            elif tag == "forward":
+                dur_el = ch.find("duration")
+                if dur_el is not None and dur_el.text:
+                    try:
+                        cur_q += float(dur_el.text) / divisions_scan
+                    except ValueError:
+                        pass
+            elif tag == "note" and ch.find("chord") is None:
+                if not is_two_staff or (ch.findtext("staff") or "1").strip() == "2":
+                    onsets.append(round(cur_q * 4.0) / 4.0)
                 dur_el = ch.find("duration")
                 if dur_el is not None and dur_el.text:
                     try:
@@ -1412,6 +1429,9 @@ def _inject_musicxml_pedals(
         elif not with_line:
             attrs["sign"] = "no"
         ET.SubElement(dt_el, "pedal", attrs)
+        if is_two_staff:
+            st_el = ET.SubElement(d_el, "staff")
+            st_el.text = "2"
         return d_el
 
     divisions = 4.0
@@ -1442,12 +1462,31 @@ def _inject_musicxml_pedals(
         new_children: list[ET.Element] = []
         for child in children:
             tag = child.tag.split("}")[-1]
-            if tag == "note" and child.find("chord") is None:
+            is_target_note = (
+                tag == "note"
+                and child.find("chord") is None
+                and (not is_two_staff or (child.findtext("staff") or "1").strip() == "2")
+            )
+            if is_target_note:
                 while ev_idx < len(bar_evs) and bar_evs[ev_idx][0] <= cursor_q + 0.05:
                     new_children.append(_make_ped_direction(bar_evs[ev_idx][1], bar_evs[ev_idx][2]))
                     ev_idx += 1
             new_children.append(child)
-            if tag == "note" and child.find("chord") is None:
+            if tag == "backup":
+                dur_el = child.find("duration")
+                if dur_el is not None and dur_el.text:
+                    try:
+                        cursor_q = max(0.0, cursor_q - float(dur_el.text) / divisions)
+                    except ValueError:
+                        pass
+            elif tag == "forward":
+                dur_el = child.find("duration")
+                if dur_el is not None and dur_el.text:
+                    try:
+                        cursor_q += float(dur_el.text) / divisions
+                    except ValueError:
+                        pass
+            elif tag == "note" and child.find("chord") is None:
                 dur_el = child.find("duration")
                 if dur_el is not None and dur_el.text:
                     try:
@@ -1468,6 +1507,211 @@ def _inject_musicxml_pedals(
 
         m_el[:] = new_children
 
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _merge_rh_lh_to_piano_grand_staff(xml_bytes: bytes) -> bytes:
+    """Convert a 2-part (RH + LH) MusicXML export into a canonical single-part 2-staff Piano Grand Staff.
+
+    Standard piano MusicXML uses ONE <part> with <staves>2</staves>, <clef number="1|2">,
+    <staff>1|2</staff>, and <backup> between staves — which engraving engines (OSMD, MuseScore,
+    Dorico, Sibelius) render with the authentic curly piano brace '{' instead of an ensemble bracket '['.
+    """
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return xml_bytes
+
+    parts = root.findall("part")
+    if len(parts) != 2:
+        return xml_bytes
+
+    rh_part_el, lh_part_el = parts[0], parts[1]
+    rh_measures = rh_part_el.findall("measure")
+    lh_measures = lh_part_el.findall("measure")
+    if not rh_measures or len(rh_measures) != len(lh_measures):
+        return xml_bytes
+
+    # 1. Replace <part-list> with a single canonical Piano <score-part id="P1">
+    part_list = root.find("part-list")
+    if part_list is not None:
+        part_list.clear()
+        sp = ET.SubElement(part_list, "score-part", {"id": "P1"})
+        pn = ET.SubElement(sp, "part-name")
+        pn.text = "Piano"
+        pa = ET.SubElement(sp, "part-abbreviation")
+        pa.text = "Pno."
+
+    def _tag_name(el: ET.Element) -> str:
+        return el.tag.split("}")[-1]
+
+    def _set_note_voice_and_staff(note_el: ET.Element, voice_str: str, staff_str: str, scale: int) -> None:
+        if scale != 1:
+            dur_el = note_el.find("duration")
+            if dur_el is not None and dur_el.text:
+                try:
+                    dur_el.text = str(int(round(float(dur_el.text) * scale)))
+                except ValueError:
+                    pass
+
+        # Remove existing voice/staff so we insert them in strict MusicXML DTD order
+        for old_tag in ("voice", "staff"):
+            old_el = note_el.find(old_tag)
+            if old_el is not None:
+                note_el.remove(old_el)
+
+        # Insert <voice> right before <type>/<dot>/<accidental>/<stem>/<beam>/<notations>
+        voice_el = ET.Element("voice")
+        voice_el.text = voice_str
+        voice_before = {"type", "dot", "accidental", "time-modification", "stem", "notehead", "beam", "notations", "lyric"}
+        v_idx = len(note_el)
+        for i, ch in enumerate(note_el):
+            if _tag_name(ch) in voice_before:
+                v_idx = i
+                break
+        note_el.insert(v_idx, voice_el)
+
+        # Insert <staff> right before <beam>/<notations>/<lyric>
+        staff_el = ET.Element("staff")
+        staff_el.text = staff_str
+        staff_before = {"beam", "notations", "lyric"}
+        s_idx = len(note_el)
+        for i, ch in enumerate(note_el):
+            if _tag_name(ch) in staff_before:
+                s_idx = i
+                break
+        note_el.insert(s_idx, staff_el)
+
+    def _set_direction_staff(dir_el: ET.Element, staff_str: str) -> None:
+        old_st = dir_el.find("staff")
+        if old_st is not None:
+            dir_el.remove(old_st)
+        st_el = ET.Element("staff")
+        st_el.text = staff_str
+        s_idx = len(dir_el)
+        for i, ch in enumerate(dir_el):
+            if _tag_name(ch) == "sound":
+                s_idx = i
+                break
+        dir_el.insert(s_idx, st_el)
+
+    def _measure_divisions(m_el: ET.Element, fallback: int) -> int:
+        attr = m_el.find("attributes")
+        if attr is not None:
+            d = attr.findtext("divisions")
+            if d:
+                try:
+                    val = int(round(float(d)))
+                    if val > 0:
+                        return val
+                except ValueError:
+                    pass
+        return fallback
+
+    merged_part = ET.Element("part", {"id": "P1"})
+    rh_div = 1
+    lh_div = 1
+    last_out_div = 0
+
+    for m_idx, (m_rh, m_lh) in enumerate(zip(rh_measures, lh_measures, strict=True)):
+        rh_div = _measure_divisions(m_rh, rh_div)
+        lh_div = _measure_divisions(m_lh, lh_div)
+        out_div = math.lcm(rh_div, lh_div)
+        rh_scale = out_div // rh_div
+        lh_scale = out_div // lh_div
+
+        new_m = ET.Element("measure", dict(m_rh.attrib))
+
+        # Build unified <attributes> (preserving key, time, staves=2 on m.1, and numbered clefs 1/2)
+        rh_attr = m_rh.find("attributes")
+        lh_attr = m_lh.find("attributes")
+        need_attr = m_idx == 0 or out_div != last_out_div or rh_attr is not None or lh_attr is not None
+        if need_attr:
+            new_attr = ET.Element("attributes")
+            if m_idx == 0 or out_div != last_out_div:
+                d_el = ET.SubElement(new_attr, "divisions")
+                d_el.text = str(out_div)
+                last_out_div = out_div
+            if rh_attr is not None:
+                for tag_k in ("key", "time"):
+                    el_k = rh_attr.find(tag_k)
+                    if el_k is not None:
+                        new_attr.append(copy.deepcopy(el_k))
+            if m_idx == 0:
+                st_cnt = ET.SubElement(new_attr, "staves")
+                st_cnt.text = "2"
+            # Staff 1 (RH) clef
+            if rh_attr is not None:
+                for cl in rh_attr.findall("clef"):
+                    cl_copy = copy.deepcopy(cl)
+                    cl_copy.attrib["number"] = "1"
+                    new_attr.append(cl_copy)
+            # Staff 2 (LH) clef (opening clef + any mid-piece dynamic clef switches)
+            if lh_attr is not None:
+                for cl in lh_attr.findall("clef"):
+                    cl_copy = copy.deepcopy(cl)
+                    cl_copy.attrib["number"] = "2"
+                    new_attr.append(cl_copy)
+            if len(new_attr) > 0:
+                new_m.append(new_attr)
+
+        # Emit Staff 1 (RH) musical content and measure total duration for <backup>
+        rh_total_dur = 0
+        barlines: list[ET.Element] = []
+        for ch in m_rh:
+            t = _tag_name(ch)
+            if t == "attributes":
+                continue
+            if t == "barline":
+                barlines.append(copy.deepcopy(ch))
+                continue
+            el_c = copy.deepcopy(ch)
+            if t == "note":
+                _set_note_voice_and_staff(el_c, "1", "1", rh_scale)
+                if el_c.find("chord") is None:
+                    d_txt = el_c.findtext("duration")
+                    if d_txt:
+                        try:
+                            rh_total_dur += int(round(float(d_txt)))
+                        except ValueError:
+                            pass
+            elif t == "direction":
+                _set_direction_staff(el_c, "1")
+            elif t in ("forward", "backup") and rh_scale != 1:
+                d_el = el_c.find("duration")
+                if d_el is not None and d_el.text:
+                    d_el.text = str(int(round(float(d_el.text) * rh_scale)))
+            new_m.append(el_c)
+
+        if rh_total_dur > 0:
+            bk = ET.SubElement(new_m, "backup")
+            bk_d = ET.SubElement(bk, "duration")
+            bk_d.text = str(rh_total_dur)
+
+        # Emit Staff 2 (LH) musical content (including injected <pedal> directions)
+        for ch in m_lh:
+            t = _tag_name(ch)
+            if t in ("attributes", "barline"):
+                continue
+            el_c = copy.deepcopy(ch)
+            if t == "note":
+                _set_note_voice_and_staff(el_c, "2", "2", lh_scale)
+            elif t == "direction":
+                _set_direction_staff(el_c, "2")
+            elif t in ("forward", "backup") and lh_scale != 1:
+                d_el = el_c.find("duration")
+                if d_el is not None and d_el.text:
+                    d_el.text = str(int(round(float(d_el.text) * lh_scale)))
+            new_m.append(el_c)
+
+        for bl in barlines:
+            new_m.append(bl)
+
+        merged_part.append(new_m)
+
+    root.remove(rh_part_el)
+    root.remove(lh_part_el)
+    root.append(merged_part)
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
@@ -1806,6 +2050,7 @@ def draft_score_from_audio(
     xml_bytes = _inject_musicxml_pedals(
         xml_bytes, pedal_spans_q, beats_per_bar, measure_count, tap_pedals_q=tap_pedals_q
     )
+    xml_bytes = _merge_rh_lh_to_piano_grand_staff(xml_bytes)
 
     parsed = parse_score_bytes(xml_bytes, f"{sc.metadata.title}.musicxml")
     quality_report = judge_sheet_quality(

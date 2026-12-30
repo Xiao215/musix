@@ -245,7 +245,7 @@ def _audit_musicxml_readability(xml_bytes: bytes) -> tuple[float, list[StaticQaI
                     if sign in ("G", "F", "C"):
                         new_clefs[st_num] = sign
 
-            # Collect per-staff pitched notes & whether the opening note is a tie continuation
+            # Collect per-staff pitched notes & whether the opening event is a tie continuation
             staff_pitches: dict[str, list[int]] = defaultdict(list)
             staff_first_tied: dict[str, bool] = {}
             children = list(m_el)
@@ -256,8 +256,12 @@ def _audit_musicxml_readability(xml_bytes: bytes) -> tuple[float, list[StaticQaI
 
             for c_idx, ch in enumerate(children):
                 tag = ch.tag.split("}")[-1]
-                if tag == "note" and ch.find("rest") is None:
+                if tag == "note":
                     st_num = (ch.findtext("staff") or "1").strip()
+                    if ch.find("rest") is not None:
+                        if st_num not in staff_first_tied:
+                            staff_first_tied[st_num] = False
+                        continue
                     p_el = ch.find("pitch")
                     if p_el is not None:
                         st = (p_el.findtext("step") or "").strip().upper()
