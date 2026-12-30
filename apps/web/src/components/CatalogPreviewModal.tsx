@@ -157,6 +157,7 @@ export function CatalogPreviewModal({
           drawComposer: false,
           drawCredits: false,
           drawPartNames: false,
+          drawMeasureNumbersOnlyAtSystemStart: true,
           drawFromMeasureNumber: 0,
           drawUpToMeasureNumber: 16,
           drawingParameters: "compacttight",

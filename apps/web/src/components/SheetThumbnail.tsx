@@ -64,6 +64,7 @@ export function SheetThumbnail({ editionId, title, composer }: SheetThumbnailPro
               drawComposer: false,
               drawCredits: false,
               drawPartNames: false,
+              drawMeasureNumbersOnlyAtSystemStart: true,
               drawFromMeasureNumber: 0,
               drawUpToMeasureNumber: 28,
               drawingParameters: "compacttight",

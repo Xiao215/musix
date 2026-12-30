@@ -156,6 +156,7 @@ export function ScoreViewer({
               drawComposer: false,
               drawCredits: false,
               drawPartNames: false,
+              drawMeasureNumbersOnlyAtSystemStart: true,
               drawingParameters: "compacttight",
             });
             const rules = osmdRef.current.EngravingRules;
@@ -240,6 +241,7 @@ export function ScoreViewer({
             drawComposer: false,
             drawCredits: false,
             drawPartNames: false,
+            drawMeasureNumbersOnlyAtSystemStart: true,
             drawingParameters: "compacttight",
           });
           const rules = osmdRef.current.EngravingRules;
@@ -324,6 +326,7 @@ export function ScoreViewer({
               drawComposer: false,
               drawCredits: false,
               drawPartNames: false,
+              drawMeasureNumbersOnlyAtSystemStart: true,
               drawingParameters: "compacttight",
             });
             const rules = osmdRef.current.EngravingRules;
