@@ -6,6 +6,7 @@ import uuid
 import wave
 from collections import OrderedDict
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
@@ -30,15 +31,20 @@ from services.mir_worker.synth_test_utils import audio_to_wav_bytes, synthesize_
 from .ai_proxy import forward_ai_proxy_request
 from .auth import (
     OAUTH_STATE_COOKIE_NAME,
+    OAUTH_STATE_TTL_SEC,
     SESSION_COOKIE_NAME,
     SESSION_TTL_SEC,
     build_google_auth_url,
-    create_oauth_state,
+    create_oauth_pkce_bundle,
     create_session_token,
+    decrypt_secret,
+    encrypt_secret,
     exchange_google_code,
     get_current_user_id,
+    get_google_oauth_config,
     is_google_oauth_configured,
-    verify_oauth_state,
+    revoke_google_token,
+    verify_oauth_pkce_bundle,
 )
 from .config import config
 from .db import (
@@ -56,6 +62,12 @@ from .db import (
     serialize_tag,
     serialize_user,
     serialize_work,
+)
+from .google_drive import (
+    DriveAuthRequiredError,
+    sync_user_library_with_drive,
+    sync_work_to_drive_best_effort,
+    trash_drive_files_best_effort,
 )
 from .settings_store import load_settings_masked, load_settings_raw, save_settings_raw
 from .storage import storage
@@ -78,6 +90,16 @@ _DECODE_ERRORS = (ValueError, EOFError, OSError, KeyError, RuntimeError, wave.Er
 # Bounded LRU cache for synthesized studio reference WAVs keyed by (edition_id, storage_key)
 _REFERENCE_AUDIO_CACHE: OrderedDict[tuple[str, str], bytes] = OrderedDict()
 _MAX_REF_AUDIO_CACHE = 16
+_BG_DRIVE_TASKS: set[asyncio.Task] = set()
+
+
+def _spawn_drive_task(coro) -> None:
+    try:
+        task = asyncio.create_task(coro)
+    except RuntimeError:
+        return
+    _BG_DRIVE_TASKS.add(task)
+    task.add_done_callback(_BG_DRIVE_TASKS.discard)
 
 
 def _validate_audio_or_midi_upload(filename: str, raw_bytes: bytes) -> str:
@@ -194,16 +216,7 @@ async def get_settings():
 async def update_settings(request: Request):
     body = await request.json()
     incoming = body.get("settings") if isinstance(body, dict) and "settings" in body else body
-    saved = save_settings_raw(incoming if isinstance(incoming, dict) else {})
-    # If signed in with Google, bind the user's Backblaze B2 vault settings to their account in DB
-    uid = get_current_user_id(request)
-    if uid and isinstance(saved.get("storage"), dict):
-        factory = get_session_factory()
-        async with factory() as session:
-            user = await session.get(UserRow, uid)
-            if user is not None:
-                user.b2_config_json = json.dumps(saved["storage"])
-                await session.commit()
+    save_settings_raw(incoming if isinstance(incoming, dict) else {})
     return {
         "ok": True,
         "settings": load_settings_masked(),
@@ -212,8 +225,13 @@ async def update_settings(request: Request):
 
 
 # ------------------------------------------------------------------
-# Google OAuth 2.0 & Account / DB / Backblaze B2 Binding
+# Google OAuth 2.0 (PKCE) & Google Drive Bidirectional Sheet Sync
 # ------------------------------------------------------------------
+
+
+class GoogleOAuthConfigRequest(BaseModel):
+    clientId: str = Field(default="", max_length=256)
+    clientSecret: str = Field(default="", max_length=256)
 
 
 @app.get("/api/auth/me")
@@ -226,30 +244,59 @@ async def auth_me(request: Request):
             user = await session.get(UserRow, uid)
             if user is not None:
                 user_payload = serialize_user(user)
+    cid, _, redirect_uri, source = get_google_oauth_config()
     return {
         "user": user_payload,
         "googleOAuthConfigured": is_google_oauth_configured(),
-        "redirectUri": config.musix_google_redirect_uri,
+        "googleOAuthSource": source,
+        "googleClientId": cid if source == "settings" else "",
+        "redirectUri": redirect_uri,
+    }
+
+
+@app.post("/api/auth/google/config")
+async def auth_google_config(req: GoogleOAuthConfigRequest):
+    """Save or clear Google OAuth 2.0 Client ID & Secret in local 0600 settings without restarting."""
+    cid = req.clientId.strip()
+    csec = req.clientSecret.strip()
+    if cid and not cid.endswith(".apps.googleusercontent.com"):
+        raise HTTPException(
+            status_code=400,
+            detail="Google Client ID should end with .apps.googleusercontent.com.",
+        )
+    patch: dict[str, str] = {"clientId": cid}
+    if csec or not cid:
+        patch["clientSecret"] = csec
+    save_settings_raw({"google": patch})
+    resolved_cid, _, redirect_uri, source = get_google_oauth_config()
+    return {
+        "ok": True,
+        "googleOAuthConfigured": is_google_oauth_configured(),
+        "googleOAuthSource": source,
+        "googleClientId": resolved_cid if source == "settings" else "",
+        "redirectUri": redirect_uri,
     }
 
 
 @app.get("/api/auth/google/login")
 async def auth_google_login():
+    _, _, redirect_uri, _ = get_google_oauth_config()
     if not is_google_oauth_configured():
         raise HTTPException(
             status_code=503,
             detail=(
-                "Google Sign-In is not configured yet. Set MUSIX_GOOGLE_CLIENT_ID and "
-                "MUSIX_GOOGLE_CLIENT_SECRET in .env and add "
-                f"{config.musix_google_redirect_uri} as an authorized redirect URI."
+                "Google Sign-In is not configured yet. Enter your Google OAuth Client ID and "
+                "Client Secret in Settings (or set MUSIX_GOOGLE_CLIENT_ID and "
+                "MUSIX_GOOGLE_CLIENT_SECRET in .env) and add "
+                f"{redirect_uri} as an authorized redirect URI."
             ),
         )
-    state = create_oauth_state()
-    resp = RedirectResponse(url=build_google_auth_url(state), status_code=302)
+    state, code_challenge, state_cookie = create_oauth_pkce_bundle()
+    resp = RedirectResponse(url=build_google_auth_url(state, code_challenge), status_code=302)
     resp.set_cookie(
         key=OAUTH_STATE_COOKIE_NAME,
-        value=state,
-        max_age=600,
+        value=state_cookie,
+        max_age=OAUTH_STATE_TTL_SEC,
         httponly=True,
         samesite="lax",
     )
@@ -262,21 +309,25 @@ async def auth_google_callback(request: Request, code: str = "", state: str = ""
     if error:
         return RedirectResponse(url=f"{frontend}/?auth_error={error}", status_code=302)
     cookie_state = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
-    if not code or not verify_oauth_state(cookie_state, state):
+    code_verifier = verify_oauth_pkce_bundle(cookie_state, state)
+    if not code or code_verifier is None:
         raise HTTPException(status_code=400, detail="Invalid or expired Google OAuth state.")
 
     try:
-        profile = await exchange_google_code(code)
+        profile = await exchange_google_code(code, code_verifier=code_verifier)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Google sign-in failed: {exc}") from exc
+
+    now = datetime.now(UTC)
+    expires_at = now + timedelta(seconds=max(60, int(profile.get("expires_in") or 3600)))
+    access_enc = encrypt_secret(profile.get("access_token", ""))
+    refresh_enc = encrypt_secret(profile.get("refresh_token", ""))
 
     factory = get_session_factory()
     async with factory() as session:
         user = (
             await session.execute(select(UserRow).where(UserRow.google_sub == profile["sub"]))
         ).scalar_one_or_none()
-        local_raw = load_settings_raw()
-        local_storage = local_raw.get("storage") if isinstance(local_raw.get("storage"), dict) else {}
 
         if user is None:
             user = UserRow(
@@ -285,24 +336,29 @@ async def auth_google_callback(request: Request, code: str = "", state: str = ""
                 email=profile["email"],
                 name=profile["name"],
                 avatar_url=profile["avatar_url"],
-                b2_config_json=json.dumps(local_storage) if local_storage.get("provider") == "backblaze_b2" else "{}",
+                google_access_token_enc=access_enc,
+                google_refresh_token_enc=refresh_enc,
+                google_token_expires_at=expires_at,
             )
             session.add(user)
         else:
             user.email = profile["email"]
             user.name = profile["name"]
             user.avatar_url = profile["avatar_url"]
-            # Restore user's bound B2 bucket if saved on their account; else bind current local B2
-            saved_b2 = json.loads(user.b2_config_json or "{}")
-            if saved_b2.get("provider") == "backblaze_b2" and saved_b2.get("b2BucketName"):
-                save_settings_raw({"storage": saved_b2})
-            elif local_storage.get("provider") == "backblaze_b2" and local_storage.get("b2BucketName"):
-                user.b2_config_json = json.dumps(local_storage)
+            if access_enc:
+                user.google_access_token_enc = access_enc
+                user.google_token_expires_at = expires_at
+            if refresh_enc:
+                user.google_refresh_token_enc = refresh_enc
         await session.commit()
         user_id = user.id
 
+    # Kick off an initial non-blocking sync with Google Drive right after sign-in
+    if access_enc or refresh_enc:
+        _spawn_drive_task(sync_user_library_with_drive(user_id, bind_unowned=True))
+
     token = create_session_token(user_id)
-    resp = RedirectResponse(url=f"{frontend}/", status_code=302)
+    resp = RedirectResponse(url=f"{frontend}/?auth_connected=1", status_code=302)
     resp.delete_cookie(OAUTH_STATE_COOKIE_NAME)
     resp.set_cookie(
         key=SESSION_COOKIE_NAME,
@@ -315,15 +371,44 @@ async def auth_google_callback(request: Request, code: str = "", state: str = ""
 
 
 @app.post("/api/auth/logout")
-async def auth_logout():
+async def auth_logout(request: Request):
+    uid = get_current_user_id(request)
+    if uid:
+        factory = get_session_factory()
+        async with factory() as session:
+            user = await session.get(UserRow, uid)
+            if user is not None:
+                tok = decrypt_secret(user.google_refresh_token_enc) or decrypt_secret(
+                    user.google_access_token_enc
+                )
+                user.google_access_token_enc = ""
+                user.google_refresh_token_enc = ""
+                user.google_token_expires_at = None
+                await session.commit()
+                if tok:
+                    _spawn_drive_task(revoke_google_token(tok))
     resp = JSONResponse({"ok": True})
     resp.delete_cookie(SESSION_COOKIE_NAME)
     return resp
 
 
+@app.post("/api/drive/sync")
+async def drive_sync(request: Request):
+    """Run a full bidirectional Google Drive sync (push local changes + pull remote sheets)."""
+    uid = get_current_user_id(request)
+    if not uid:
+        raise HTTPException(status_code=401, detail="Sign in with Google first.")
+    try:
+        return await sync_user_library_with_drive(uid, bind_unowned=True)
+    except DriveAuthRequiredError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Google Drive sync failed: {exc}") from exc
+
+
 @app.post("/api/auth/bind-local")
 async def auth_bind_local(request: Request):
-    """Bind all unowned local works and practice sessions in SQLite to the signed-in Google account."""
+    """Bind all unowned local works to the signed-in Google account and sync with Google Drive."""
     uid = get_current_user_id(request)
     if not uid:
         raise HTTPException(status_code=401, detail="Sign in with Google first.")
@@ -342,7 +427,26 @@ async def auth_bind_local(request: Request):
         for s in unowned_sessions:
             s.owner_user_id = uid
         await session.commit()
-    return {"ok": True, "boundWorks": len(unowned_works), "boundSessions": len(unowned_sessions)}
+        user = await session.get(UserRow, uid)
+        has_drive = bool(
+            user and (user.google_refresh_token_enc or user.google_access_token_enc)
+        )
+
+    drive_summary = None
+    if has_drive:
+        try:
+            drive_summary = await sync_user_library_with_drive(uid, bind_unowned=False)
+        except DriveAuthRequiredError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Google Drive sync failed: {exc}") from exc
+
+    return {
+        "ok": True,
+        "boundWorks": len(unowned_works),
+        "boundSessions": len(unowned_sessions),
+        "driveSync": drive_summary,
+    }
 
 
 @app.post("/api/ai/proxy")
@@ -563,11 +667,14 @@ async def delete_tag(tag_id: str):
 
 
 @app.patch("/api/works/{work_id}/tags")
-async def patch_work_tags(work_id: str, req: PatchWorkTagsRequest):
+async def patch_work_tags(work_id: str, req: PatchWorkTagsRequest, request: Request):
+    uid = get_current_user_id(request)
     factory = get_session_factory()
     async with factory() as session:
         reloaded = await _apply_work_tag_delta(session, work_id, req.add, req.remove, source="user")
         tags = await _list_tags_with_counts(session)
+        if uid:
+            _spawn_drive_task(sync_work_to_drive_best_effort(uid, work_id))
         return {"work": serialize_work(reloaded), "tags": tags}
 
 
@@ -681,7 +788,8 @@ async def auto_tag_untagged_works(request: Request):
 
 
 @app.delete("/api/works/{work_id}")
-async def delete_work(work_id: str):
+async def delete_work(work_id: str, request: Request):
+    uid = get_current_user_id(request)
     factory = get_session_factory()
     async with factory() as session:
         row = await session.get(WorkRow, work_id)
@@ -689,11 +797,14 @@ async def delete_work(work_id: str):
             raise HTTPException(status_code=404, detail="Work not found")
 
         keys_to_delete: list[str] = []
+        drive_ids_to_trash: list[str] = []
         edition_ids = [ed.id for ed in row.editions]
         for ed in row.editions:
             keys_to_delete.append(ed.storage_key)
             if ed.source_storage_key:
                 keys_to_delete.append(ed.source_storage_key)
+            if ed.drive_file_id:
+                drive_ids_to_trash.append(ed.drive_file_id)
 
         if edition_ids:
             sess_rows = (
@@ -718,6 +829,8 @@ async def delete_work(work_id: str):
 
     for key in keys_to_delete:
         await asyncio.to_thread(storage.delete_key, key)
+    if uid and drive_ids_to_trash:
+        _spawn_drive_task(trash_drive_files_best_effort(uid, drive_ids_to_trash))
     return {"ok": True}
 
 
@@ -826,6 +939,9 @@ async def upload_sheet(
         reloaded_ed = (
             await session.execute(select(EditionRow).where(EditionRow.id == edition_id))
         ).scalar_one()
+        uid = get_current_user_id(request)
+        if uid:
+            _spawn_drive_task(sync_work_to_drive_best_effort(uid, target_work_id))
         return {
             "work": serialize_work(reloaded_work),
             "edition": serialize_edition(reloaded_ed),
@@ -972,6 +1088,7 @@ async def create_edition_overlay(edition_id: str, req: CreateOverlayRequest):
 
 @app.post("/api/sheets/omr-import")
 async def omr_import_sheet(
+    request: Request,
     file: UploadFile = File(...),
     title: str = Form(""),
     composer: str = Form(""),
@@ -1067,6 +1184,9 @@ async def omr_import_sheet(
             await asyncio.to_thread(storage.delete_key, k)
         raise
 
+    uid = get_current_user_id(request)
+    if uid:
+        _spawn_drive_task(sync_work_to_drive_best_effort(uid, work_id))
     return {
         "work": serialize_work(reloaded_work),
         "edition": serialize_edition(reloaded_ed),
@@ -2101,6 +2221,7 @@ async def apply_sheet_refinements(edition_id: str, req: ApplyRefinementsRequest)
 
 @app.post("/api/sheets/draft-from-audio")
 async def draft_sheet_from_audio(
+    request: Request,
     file: UploadFile | None = File(default=None),
     title: str = Form(""),
     composer: str = Form(""),
@@ -2258,6 +2379,9 @@ async def draft_sheet_from_audio(
             await asyncio.to_thread(storage.delete_key, k)
         raise
 
+    uid = get_current_user_id(request)
+    if uid:
+        _spawn_drive_task(sync_work_to_drive_best_effort(uid, work_id))
     return {
         "work": serialize_work(reloaded_work),
         "edition": serialize_edition(reloaded_ed),
@@ -2350,6 +2474,9 @@ async def _persist_video_draft_result(
             await asyncio.to_thread(storage.delete_key, k)
         raise
 
+    uid = get_current_user_id(request)
+    if uid:
+        _spawn_drive_task(sync_work_to_drive_best_effort(uid, work_id))
     return {
         "work": serialize_work(reloaded_work),
         "edition": serialize_edition(reloaded_ed),
@@ -2722,9 +2849,11 @@ class CatalogImportUrlRequest(BaseModel):
 
 
 @app.post("/api/catalog/import")
-async def catalog_import(req: CatalogImportRequest):
+async def catalog_import(req: CatalogImportRequest, request: Request):
     from services.mir_worker.catalog import fetch_catalog_entry_xml, get_catalog_entry
     from services.mir_worker.score_refiner import judge_sheet_quality
+
+    uid = get_current_user_id(request)
 
     entry = get_catalog_entry(req.catalogId)
     if entry is None:
@@ -2788,6 +2917,7 @@ async def catalog_import(req: CatalogImportRequest):
         async with factory() as session:
             work = WorkRow(
                 id=work_id,
+                owner_user_id=uid,
                 title=entry.title,
                 composer=entry.composer,
                 genre_profile=entry.genre_profile,
@@ -2824,6 +2954,8 @@ async def catalog_import(req: CatalogImportRequest):
         await asyncio.to_thread(storage.delete_key, xml_key)
         raise
 
+    if uid:
+        _spawn_drive_task(sync_work_to_drive_best_effort(uid, work_id))
     return {
         "work": serialize_work(reloaded_work),
         "edition": serialize_edition(reloaded_ed),
@@ -2833,8 +2965,9 @@ async def catalog_import(req: CatalogImportRequest):
 
 
 @app.post("/api/catalog/import-url")
-async def catalog_import_url(req: CatalogImportUrlRequest):
+async def catalog_import_url(req: CatalogImportUrlRequest, request: Request):
     """Import any public HTTPS .mxl / .musicxml / .xml sheet music URL (OpenScore, GitHub, PDMX, etc.)."""
+    uid = get_current_user_id(request)
     from services.mir_worker.catalog import fetch_remote_musicxml_url
     from services.mir_worker.score_refiner import judge_sheet_quality
 
@@ -2913,6 +3046,8 @@ async def catalog_import_url(req: CatalogImportUrlRequest):
         await asyncio.to_thread(storage.delete_key, xml_key)
         raise
 
+    if uid:
+        _spawn_drive_task(sync_work_to_drive_best_effort(uid, work_id))
     return {
         "work": serialize_work(reloaded_work),
         "edition": serialize_edition(reloaded_ed),

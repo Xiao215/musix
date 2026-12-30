@@ -1748,6 +1748,11 @@ export function App() {
           storageInfo={storageInfo}
           authStatus={authStatus}
           initialTab={settingsInitialTab}
+          onAuthChanged={async () => {
+            const fresh = await fetchAuthMe().catch(() => null);
+            setAuthStatus(fresh);
+            await loadInitialData();
+          }}
           onSave={handleSaveSettings}
           onClose={() => setSettingsOpen(false)}
         />

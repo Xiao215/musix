@@ -529,19 +529,53 @@ export interface AuthUser {
   email: string;
   name: string;
   avatarUrl: string;
-  b2Connected: boolean;
-  b2Bucket: string;
+  driveConnected: boolean;
+  driveFolderId: string;
+  lastDriveSyncAt: string | null;
   createdAt: string;
 }
 
 export interface AuthStatus {
   user: AuthUser | null;
   googleOAuthConfigured: boolean;
+  googleOAuthSource?: "env" | "settings" | "none";
+  googleClientId?: string;
   redirectUri: string;
+}
+
+export interface DriveSyncResult {
+  ok: boolean;
+  folderId: string;
+  folderName: string;
+  pushed: number;
+  updated: number;
+  pulled: number;
+  skipped: number;
+  totalRemote: number;
+  lastSyncAt: string;
 }
 
 export async function fetchAuthMe(): Promise<AuthStatus> {
   return parseJsonOrThrow<AuthStatus>(await fetch("/api/auth/me"));
+}
+
+export async function saveGoogleOAuthConfig(payload: {
+  clientId: string;
+  clientSecret: string;
+}): Promise<{
+  ok: boolean;
+  googleOAuthConfigured: boolean;
+  googleOAuthSource: "env" | "settings" | "none";
+  googleClientId: string;
+  redirectUri: string;
+}> {
+  return parseJsonOrThrow(
+    await fetch("/api/auth/google/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+  );
 }
 
 export async function logoutAuth(): Promise<void> {
@@ -550,10 +584,17 @@ export async function logoutAuth(): Promise<void> {
   );
 }
 
+export async function syncGoogleDrive(): Promise<DriveSyncResult> {
+  return parseJsonOrThrow<DriveSyncResult>(
+    await fetch("/api/drive/sync", { method: "POST" })
+  );
+}
+
 export async function bindLocalSheetsToAccount(): Promise<{
   ok: boolean;
   boundWorks: number;
   boundSessions: number;
+  driveSync?: DriveSyncResult | null;
 }> {
   return parseJsonOrThrow(
     await fetch("/api/auth/bind-local", { method: "POST" })

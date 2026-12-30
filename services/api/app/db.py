@@ -33,6 +33,15 @@ class UserRow(Base):
     name: Mapped[str] = mapped_column(String(255), default="")
     avatar_url: Mapped[str] = mapped_column(String(512), default="")
     b2_config_json: Mapped[str] = mapped_column(Text, default="{}")
+    google_access_token_enc: Mapped[str] = mapped_column(Text, default="")
+    google_refresh_token_enc: Mapped[str] = mapped_column(Text, default="")
+    google_token_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    drive_folder_id: Mapped[str] = mapped_column(String(128), default="")
+    last_drive_sync_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)
     )
@@ -108,6 +117,8 @@ class EditionRow(Base):
     pitch_contour_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
     storage_key: Mapped[str] = mapped_column(String(512), nullable=False)
     source_storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    drive_file_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    drive_synced_sha256: Mapped[str] = mapped_column(String(64), default="")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)
     )
@@ -203,6 +214,26 @@ async def init_db_and_seed(database_url: str | None = None) -> None:
                 await conn.execute(
                     text("ALTER TABLE editions ADD COLUMN source_storage_key VARCHAR(512)")
                 )
+            if "drive_file_id" not in col_names:
+                await conn.execute(
+                    text("ALTER TABLE editions ADD COLUMN drive_file_id VARCHAR(128)")
+                )
+            if "drive_synced_sha256" not in col_names:
+                await conn.execute(
+                    text("ALTER TABLE editions ADD COLUMN drive_synced_sha256 VARCHAR(64) DEFAULT ''")
+                )
+            user_cols = {
+                c[1] for c in (await conn.execute(text("PRAGMA table_info(users)"))).fetchall()
+            }
+            for col_name, col_ddl in (
+                ("google_access_token_enc", "TEXT DEFAULT ''"),
+                ("google_refresh_token_enc", "TEXT DEFAULT ''"),
+                ("google_token_expires_at", "DATETIME"),
+                ("drive_folder_id", "VARCHAR(128) DEFAULT ''"),
+                ("last_drive_sync_at", "DATETIME"),
+            ):
+                if col_name not in user_cols:
+                    await conn.execute(text(f"ALTER TABLE users ADD COLUMN {col_name} {col_ddl}"))
             work_cols = {c[1] for c in (await conn.execute(text("PRAGMA table_info(works)"))).fetchall()}
             if "owner_user_id" not in work_cols:
                 await conn.execute(text("ALTER TABLE works ADD COLUMN owner_user_id VARCHAR(64)"))
@@ -287,29 +318,25 @@ def serialize_edition(row: EditionRow) -> dict:
         "qaIssues": json.loads(row.qa_issues_json or "[]"),
         "pitchContourHash": row.pitch_contour_hash,
         "storageKey": row.storage_key,
+        "driveFileId": row.drive_file_id or None,
         "overlays": [serialize_overlay(o) for o in row.overlays],
         "createdAt": row.created_at.isoformat(),
     }
 
 
 def serialize_user(row: UserRow) -> dict:
-    try:
-        b2_cfg = json.loads(row.b2_config_json or "{}")
-    except Exception:
-        b2_cfg = {}
-    b2_connected = bool(
-        b2_cfg.get("provider") == "backblaze_b2"
-        and b2_cfg.get("b2BucketName")
-        and b2_cfg.get("b2KeyId")
-        and b2_cfg.get("b2ApplicationKey")
+    drive_connected = bool(
+        (row.google_refresh_token_enc or "").strip()
+        or (row.google_access_token_enc or "").strip()
     )
     return {
         "id": row.id,
         "email": row.email,
         "name": row.name,
         "avatarUrl": row.avatar_url,
-        "b2Connected": b2_connected,
-        "b2Bucket": str(b2_cfg.get("b2BucketName") or "") if b2_connected else "",
+        "driveConnected": drive_connected,
+        "driveFolderId": row.drive_folder_id or "",
+        "lastDriveSyncAt": row.last_drive_sync_at.isoformat() if row.last_drive_sync_at else None,
         "createdAt": row.created_at.isoformat(),
     }
 

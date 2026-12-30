@@ -3,19 +3,21 @@ import {
   AlertTriangle,
   Check,
   Cloud,
+  Copy,
+  ExternalLink,
   FileUp,
   Link2,
   Loader2,
   LogIn,
   LogOut,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
   X,
 } from "lucide-react";
 import type { OpenCatalogItem, SheetTag, WorkWithEditions } from "@musix/music-core";
 import {
-  bindLocalSheetsToAccount,
   draftSheetFromAudio,
   draftSheetFromVideoStream,
   importCatalogEntry,
@@ -23,7 +25,9 @@ import {
   logoutAuth,
   LowPianoConfidenceError,
   omrImportSheet,
+  saveGoogleOAuthConfig,
   searchOpenCatalog,
+  syncGoogleDrive,
   uploadSheetFile,
   type AuthStatus,
   type LiveExtractionNote,
@@ -77,8 +81,35 @@ export function SheetStudioView({
 }: SheetStudioViewProps) {
   const [vaultQuery, setVaultQuery] = useState("");
   const [showGoogleSetup, setShowGoogleSetup] = useState(false);
+  const [googleClientIdInput, setGoogleClientIdInput] = useState("");
+  const [googleClientSecretInput, setGoogleClientSecretInput] = useState("");
+  const [savingGoogleCfg, setSavingGoogleCfg] = useState(false);
+  const [copiedRedirect, setCopiedRedirect] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
-  const [bindingLocal, setBindingLocal] = useState(false);
+  const [syncingDrive, setSyncingDrive] = useState(false);
+
+  useEffect(() => {
+    if (authStatus?.googleClientId && !googleClientIdInput) {
+      setGoogleClientIdInput(authStatus.googleClientId);
+    }
+  }, [authStatus?.googleClientId, googleClientIdInput]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const connected = params.get("auth_connected");
+    const authErr = params.get("auth_error");
+    if (connected === "1") {
+      setAuthNotice("Signed in with Google. Syncing your library with Google Drive...");
+      params.delete("auth_connected");
+      const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}`;
+      window.history.replaceState({}, "", nextUrl);
+    } else if (authErr) {
+      setAuthNotice(`Google sign-in canceled or failed (${authErr}).`);
+      params.delete("auth_error");
+      const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}`;
+      window.history.replaceState({}, "", nextUrl);
+    }
+  }, []);
 
   // Unified Import state
   const [omniLink, setOmniLink] = useState("");
@@ -399,6 +430,30 @@ export function SheetStudioView({
     setShowGoogleSetup((v) => !v);
   };
 
+  const handleSaveGoogleConfigAndSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cid = googleClientIdInput.trim();
+    const csec = googleClientSecretInput.trim();
+    if (!cid || !csec) {
+      setAuthNotice("Enter both your Google OAuth Client ID and Client Secret.");
+      return;
+    }
+    setSavingGoogleCfg(true);
+    setAuthNotice(null);
+    try {
+      const res = await saveGoogleOAuthConfig({ clientId: cid, clientSecret: csec });
+      if (res.googleOAuthConfigured) {
+        window.location.href = "/api/auth/google/login";
+      } else {
+        setAuthNotice("Could not verify Google OAuth credentials.");
+      }
+    } catch (err) {
+      setAuthNotice(err instanceof Error ? err.message : "Could not save Google credentials.");
+    } finally {
+      setSavingGoogleCfg(false);
+    }
+  };
+
   const handleLogout = async () => {
     try {
       await logoutAuth();
@@ -409,20 +464,26 @@ export function SheetStudioView({
     }
   };
 
-  const handleBindLocal = async () => {
-    setBindingLocal(true);
+  const handleSyncDrive = async () => {
+    setSyncingDrive(true);
+    setAuthNotice(null);
     try {
-      const res = await bindLocalSheetsToAccount();
+      const res = await syncGoogleDrive();
+      const parts: string[] = [];
+      if (res.pushed > 0) parts.push(`${res.pushed} uploaded`);
+      if (res.updated > 0) parts.push(`${res.updated} updated`);
+      if (res.pulled > 0) parts.push(`${res.pulled} pulled`);
       setAuthNotice(
-        res.boundWorks > 0
-          ? `Bound ${res.boundWorks} local sheet(s) to your Google account.`
-          : "All sheets are already bound to your Google account."
+        parts.length > 0
+          ? `Google Drive synced (${parts.join(", ")}).`
+          : `Google Drive is up to date (${res.totalRemote} sheet${res.totalRemote === 1 ? "" : "s"} in "${res.folderName}").`
       );
+      await onAuthChanged?.();
       await onRefreshWorks();
     } catch (err) {
-      setAuthNotice(err instanceof Error ? err.message : "Could not bind local sheets.");
+      setAuthNotice(err instanceof Error ? err.message : "Google Drive sync failed.");
     } finally {
-      setBindingLocal(false);
+      setSyncingDrive(false);
     }
   };
 
@@ -733,8 +794,10 @@ export function SheetStudioView({
             </div>
             <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
               {user
-                ? "Your Google account is connected — sheets and library metadata stay bound to your account."
-                : "Sign in with Google to bind your library and sync sheets to your Google Drive (15 GB free)."}
+                ? user.lastDriveSyncAt
+                  ? `Synced to Google Drive ("Musix Sheets") · last synced ${new Date(user.lastDriveSyncAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+                  : 'Connected to Google Drive ("Musix Sheets") — sheets sync automatically.'
+                : "Sign in with Google to back up and sync sheets to your Google Drive."}
             </div>
           </div>
         </div>
@@ -745,12 +808,12 @@ export function SheetStudioView({
               <button
                 type="button"
                 className="btn btn-sm"
-                disabled={bindingLocal}
-                onClick={() => void handleBindLocal()}
-                title="Bind any local unowned sheets to your Google account"
+                disabled={syncingDrive}
+                onClick={() => void handleSyncDrive()}
+                title="Push local changes and pull sheets from Google Drive"
               >
-                {bindingLocal ? <Loader2 size={12.5} className="spin" /> : <Check size={12.5} />}
-                Sync Local Sheets
+                {syncingDrive ? <Loader2 size={12.5} className="spin" /> : <RefreshCw size={12.5} />}
+                Sync Now
               </button>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => void handleLogout()}>
                 <LogOut size={13} />
@@ -781,21 +844,74 @@ export function SheetStudioView({
       )}
 
       {showGoogleSetup && !user && (
-        <div className="surface-panel google-setup-card">
+        <form className="surface-panel google-setup-card" onSubmit={(e) => void handleSaveGoogleConfigAndSignIn(e)}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
-            <div>
+            <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ fontWeight: 600, fontSize: 13.5 }}>
-                Connect Google Sign-In &amp; Google Drive Sync
+                One-time Google OAuth Setup
               </div>
-              <p style={{ margin: "4px 0 8px", fontSize: 12.5, color: "var(--ink-secondary)" }}>
-                Add your Google Cloud OAuth credentials to <code>.env</code> (with Google Drive API
-                enabled) and restart the backend to sign in and sync your sheets to Google Drive:
+              <p style={{ margin: "4px 0 10px", fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
+                Create a Web OAuth Client in{" "}
+                <a
+                  href="https://console.cloud.google.com/apis/credentials"
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ color: "var(--accent)", textDecoration: "underline", display: "inline-flex", alignItems: "center", gap: 3 }}
+                >
+                  Google Cloud Console
+                  <ExternalLink size={11} />
+                </a>{" "}
+                (enable <strong>Google Drive API</strong>) and add this authorized redirect URI:
               </p>
-              <pre className="google-setup-code mono">
-{`MUSIX_GOOGLE_CLIENT_ID=<your-client-id>.apps.googleusercontent.com
-MUSIX_GOOGLE_CLIENT_SECRET=<your-client-secret>
-MUSIX_GOOGLE_REDIRECT_URI=${authStatus?.redirectUri || "http://127.0.0.1:8000/api/auth/google/callback"}`}
-              </pre>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 10, flexWrap: "wrap" }}>
+                <code className="google-setup-code mono" style={{ padding: "5px 9px", margin: 0, fontSize: 11.5 }}>
+                  {authStatus?.redirectUri || "http://127.0.0.1:8000/api/auth/google/callback"}
+                </code>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => {
+                    const uri = authStatus?.redirectUri || "http://127.0.0.1:8000/api/auth/google/callback";
+                    void navigator.clipboard?.writeText(uri);
+                    setCopiedRedirect(true);
+                    window.setTimeout(() => setCopiedRedirect(false), 1800);
+                  }}
+                >
+                  {copiedRedirect ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedRedirect ? "Copied" : "Copy URI"}
+                </button>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 8 }}>
+                <input
+                  type="text"
+                  className="input mono"
+                  style={{ fontSize: 12 }}
+                  placeholder="Client ID (xxx.apps.googleusercontent.com)"
+                  value={googleClientIdInput}
+                  onChange={(e) => setGoogleClientIdInput(e.target.value)}
+                  aria-label="Google OAuth Client ID"
+                  required
+                />
+                <input
+                  type="password"
+                  className="input mono"
+                  style={{ fontSize: 12 }}
+                  placeholder="Client Secret (GOCSPX-...)"
+                  value={googleClientSecretInput}
+                  onChange={(e) => setGoogleClientSecretInput(e.target.value)}
+                  aria-label="Google OAuth Client Secret"
+                  required
+                />
+              </div>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                  Saved locally (0600 permissions) — or set <code>MUSIX_GOOGLE_CLIENT_ID</code> / <code>MUSIX_GOOGLE_CLIENT_SECRET</code> in <code>.env</code>.
+                </span>
+                <button type="submit" className="btn btn-primary btn-sm" disabled={savingGoogleCfg}>
+                  {savingGoogleCfg ? <Loader2 size={12.5} className="spin" /> : <LogIn size={12.5} />}
+                  Save &amp; Sign in with Google
+                </button>
+              </div>
             </div>
             <button
               type="button"
@@ -806,7 +922,7 @@ MUSIX_GOOGLE_REDIRECT_URI=${authStatus?.redirectUri || "http://127.0.0.1:8000/ap
               <X size={14} />
             </button>
           </div>
-        </div>
+        </form>
       )}
 
       {works.length > 0 && (

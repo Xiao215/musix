@@ -20,13 +20,19 @@ import {
   type AppSettings,
   type SettingsTabId,
 } from "@musix/music-core";
-import type { AuthStatus, StorageInfo } from "../api/client";
+import {
+  logoutAuth,
+  syncGoogleDrive,
+  type AuthStatus,
+  type StorageInfo,
+} from "../api/client";
 
 interface SettingsModalProps {
   settings: AppSettings;
   storageInfo: StorageInfo | null;
   authStatus?: AuthStatus | null;
   initialTab?: SettingsTabId;
+  onAuthChanged?: () => Promise<void>;
   onSave: (next: AppSettings) => Promise<void>;
   onClose: () => void;
 }
@@ -330,12 +336,15 @@ export function SettingsModal({
   storageInfo,
   authStatus,
   initialTab = "general",
+  onAuthChanged,
   onSave,
   onClose,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<SettingsTabId>(initialTab);
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [showApiKey, setShowApiKey] = useState(false);
+  const [syncingDrive, setSyncingDrive] = useState(false);
+  const [driveMessage, setDriveMessage] = useState<string | null>(null);
 
   const [models, setModels] = useState<string[]>([]);
   const [probing, setProbing] = useState(false);
@@ -518,16 +527,73 @@ export function SettingsModal({
                       </div>
                       <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
                         {authStatus?.user
-                          ? authStatus.user.email
-                          : "Sign in with Google to sync sheets across devices."}
+                          ? `${authStatus.user.email}${
+                              authStatus.user.lastDriveSyncAt
+                                ? ` · synced ${new Date(authStatus.user.lastDriveSyncAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+                                : ""
+                            }`
+                          : authStatus?.googleOAuthConfigured
+                            ? "Sign in with Google to sync sheets to your Google Drive."
+                            : "Configure Google OAuth credentials on the Sheets page or in .env."}
                       </div>
+                      {driveMessage && (
+                        <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 4 }}>
+                          {driveMessage}
+                        </div>
+                      )}
                     </div>
-                    {!authStatus?.user && authStatus?.googleOAuthConfigured && (
-                      <a href="/api/auth/google/login" className="btn btn-primary btn-sm">
-                        <LogIn size={13} />
-                        Sign in
-                      </a>
-                    )}
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                      {authStatus?.user ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={syncingDrive}
+                            onClick={async () => {
+                              setSyncingDrive(true);
+                              setDriveMessage(null);
+                              try {
+                                const res = await syncGoogleDrive();
+                                setDriveMessage(
+                                  `Synced (${res.pushed} uploaded, ${res.updated} updated, ${res.pulled} pulled).`
+                                );
+                                await onAuthChanged?.();
+                              } catch (err) {
+                                setDriveMessage(
+                                  err instanceof Error ? err.message : "Sync failed."
+                                );
+                              } finally {
+                                setSyncingDrive(false);
+                              }
+                            }}
+                          >
+                            {syncingDrive ? (
+                              <Loader2 size={12.5} className="spin" />
+                            ) : (
+                              <RefreshCw size={12.5} />
+                            )}
+                            Sync Now
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={async () => {
+                              await logoutAuth();
+                              await onAuthChanged?.();
+                            }}
+                          >
+                            Sign out
+                          </button>
+                        </>
+                      ) : (
+                        authStatus?.googleOAuthConfigured && (
+                          <a href="/api/auth/google/login" className="btn btn-primary btn-sm">
+                            <LogIn size={13} />
+                            Sign in
+                          </a>
+                        )
+                      )}
+                    </div>
                   </div>
                 </div>
 

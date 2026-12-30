@@ -52,6 +52,10 @@ DEFAULT_SETTINGS: dict = {
         "b2PublicCdnUrl": "",
         "autoPruneUnstarredDays": 90,
     },
+    "google": {
+        "clientId": "",
+        "clientSecret": "",
+    },
 }
 
 
@@ -132,6 +136,7 @@ def load_settings_masked(settings_path: Path | None = None) -> dict:
     masked["storage"]["b2ApplicationKey"] = mask_secret(
         raw["storage"].get("b2ApplicationKey", "")
     )
+    masked["google"]["clientSecret"] = mask_secret(raw.get("google", {}).get("clientSecret", ""))
     return masked
 
 
@@ -150,6 +155,12 @@ def save_settings_raw(incoming: dict, settings_path: Path | None = None) -> dict
     )
     if isinstance(incoming_b2_key, str) and is_masked(incoming_b2_key):
         merged["storage"]["b2ApplicationKey"] = existing["storage"].get("b2ApplicationKey", "")
+
+    incoming_google_secret = (
+        (incoming.get("google") or {}).get("clientSecret") if isinstance(incoming, dict) else None
+    )
+    if isinstance(incoming_google_secret, str) and is_masked(incoming_google_secret):
+        merged["google"]["clientSecret"] = existing.get("google", {}).get("clientSecret", "")
 
     merged["coach"]["ignoreRecordingQuality"] = True
     _write_json_atomic(path, merged)
