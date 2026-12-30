@@ -31,4 +31,30 @@ describe("sanitizeMusicXmlForDisplay", () => {
     expect(cleaned).not.toContain("\uE567");
     expect(cleaned).not.toContain("\uE263");
   });
+
+  it("removes orphaned, reversed (stop-before-start), and unclosed <wedge> hairpins while preserving valid ones", () => {
+    const sample = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part id="P1">
+    <measure number="27">
+      <direction><direction-type><wedge type="crescendo"/></direction-type><staff>1</staff></direction>
+      <direction><direction-type><wedge type="stop"/></direction-type><staff>1</staff></direction>
+    </measure>
+    <measure number="28">
+      <direction><direction-type><wedge type="stop"/></direction-type><staff>1</staff></direction>
+      <direction><direction-type><wedge type="diminuendo"/></direction-type><staff>1</staff></direction>
+    </measure>
+    <measure number="67">
+      <direction><direction-type><wedge type="crescendo"/></direction-type><staff>1</staff></direction>
+      <direction><direction-type><wedge type="stop"/></direction-type><staff>1</staff></direction>
+    </measure>
+  </part>
+</score-partwise>`;
+
+    const cleaned = sanitizeMusicXmlForDisplay(sample);
+    const doc = new DOMParser().parseFromString(cleaned, "application/xml");
+    const wedges = Array.from(doc.getElementsByTagName("wedge")).map((w) => w.getAttribute("type"));
+    // Both valid crescendos (m.27 and m.67) remain intact; reversed/unclosed m.28 diminuendo is removed!
+    expect(wedges).toEqual(["crescendo", "stop", "crescendo", "stop"]);
+  });
 });
