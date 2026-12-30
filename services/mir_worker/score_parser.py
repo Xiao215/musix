@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
 from pathlib import Path
@@ -197,10 +198,217 @@ def _safe_offset_in_hierarchy(el: object, root: stream.Stream) -> float | None:
         return None
 
 
+def _audit_musicxml_readability(xml_bytes: bytes) -> tuple[float, list[StaticQaIssue]]:
+    """Audit raw MusicXML for human sight-reading / engraving defects.
+
+    Catches:
+    1. MID_TIE_CLEF_CHANGE: changing clef on a measure whose opening note is tied from the previous bar
+       (creates diagonal ties slashing across the clef sign).
+    2. EXCESSIVE_CLEF_SWITCHING: clef whiplash (flip-flopping within <= 2 bars or needless 1-bar Bass->Treble
+       switches for notes <= A4 that read cleanly in bass clef).
+    3. EXTREME_LEDGER_LINES: sustained (>= 2 consecutive bars) 5+ ledger-line notes (>= D5 in Bass Clef
+       or <= D3 in Treble Clef) without switching clefs.
+    4. MALFORMED_PEDAL_MARKING: nested <pedal type="start"> without intervening stop, or start after last note.
+    """
+    issues: list[StaticQaIssue] = []
+    penalty = 0.0
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return 0.0, []
+
+    step_semis = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+    mid_tie_pen = 0.0
+    whiplash_pen = 0.0
+    ledger_pen = 0.0
+    pedal_pen = 0.0
+
+    for p_idx, part_el in enumerate(root.findall("part")):
+        # Track active clef sign per staff number within this part
+        cur_clef: dict[str, str] = {}
+        clef_history: dict[str, list[tuple[int, str, int]]] = defaultdict(list)  # (bar, sign, max_midi_in_bar)
+        extreme_run: dict[str, list[int]] = defaultdict(list)
+        pedal_open = False
+
+        for m_idx, m_el in enumerate(part_el.findall("measure")):
+            try:
+                m_num = int(m_el.attrib.get("number", str(m_idx + 1)))
+            except ValueError:
+                m_num = m_idx + 1
+
+            # Collect clef changes in this measure (by staff number)
+            new_clefs: dict[str, str] = {}
+            for attr_el in m_el.findall("attributes"):
+                for cl_el in attr_el.findall("clef"):
+                    st_num = cl_el.attrib.get("number", "1")
+                    sign = (cl_el.findtext("sign") or "").strip().upper()
+                    if sign in ("G", "F", "C"):
+                        new_clefs[st_num] = sign
+
+            # Collect per-staff pitched notes & whether the opening note is a tie continuation
+            staff_pitches: dict[str, list[int]] = defaultdict(list)
+            staff_first_tied: dict[str, bool] = {}
+            children = list(m_el)
+            last_note_idx = max(
+                (i for i, ch in enumerate(children) if ch.tag.split("}")[-1] == "note"),
+                default=-1,
+            )
+
+            for c_idx, ch in enumerate(children):
+                tag = ch.tag.split("}")[-1]
+                if tag == "note" and ch.find("rest") is None:
+                    st_num = (ch.findtext("staff") or "1").strip()
+                    p_el = ch.find("pitch")
+                    if p_el is not None:
+                        st = (p_el.findtext("step") or "").strip().upper()
+                        alt = int(p_el.findtext("alter") or "0")
+                        octv = int(p_el.findtext("octave") or "4")
+                        if st in step_semis:
+                            mv = step_semis[st] + alt + (octv + 1) * 12
+                            staff_pitches[st_num].append(mv)
+                            if st_num not in staff_first_tied:
+                                tie_types = {t.attrib.get("type") for t in ch.findall("tie")}
+                                staff_first_tied[st_num] = bool(tie_types & {"stop", "continue"})
+                elif tag == "direction":
+                    p_tag = ch.find(".//pedal")
+                    if p_tag is not None and p_tag.attrib.get("line", "yes") == "yes":
+                        pt = (p_tag.attrib.get("type") or "").strip().lower()
+                        if pt == "start":
+                            if pedal_open and pedal_pen < 15.0:
+                                issues.append(
+                                    StaticQaIssue(
+                                        id=f"qa-ped-nested-{p_idx}-{m_num}",
+                                        measure=m_num,
+                                        severity="warning",
+                                        code="MALFORMED_PEDAL_MARKING",
+                                        message=f"Nested sustain pedal start in measure {m_num} without closing the previous pedal.",
+                                        suggestion="Close each pedal span cleanly before starting the next re-pedal.",
+                                    )
+                                )
+                                pedal_pen += 5.0
+                            if c_idx > last_note_idx and last_note_idx >= 0 and pedal_pen < 15.0:
+                                issues.append(
+                                    StaticQaIssue(
+                                        id=f"qa-ped-end-{p_idx}-{m_num}",
+                                        measure=m_num,
+                                        severity="warning",
+                                        code="MALFORMED_PEDAL_MARKING",
+                                        message=f"Pedal start placed after the last note of measure {m_num}.",
+                                        suggestion="Anchor pedal starts to the downbeat of the next measure instead of the barline.",
+                                    )
+                                )
+                                pedal_pen += 5.0
+                            pedal_open = True
+                        elif pt == "stop":
+                            pedal_open = False
+
+            # Evaluate clef transitions & ledger-line readability per staff
+            for st_num, sign in new_clefs.items():
+                prev_sign = cur_clef.get(st_num)
+                if prev_sign is not None and prev_sign != sign and m_num > 1:
+                    # Check 1: Mid-tie clef change
+                    if staff_first_tied.get(st_num, False) and mid_tie_pen < 20.0:
+                        issues.append(
+                            StaticQaIssue(
+                                id=f"qa-clef-tie-{p_idx}-{st_num}-{m_num}",
+                                measure=m_num,
+                                severity="warning",
+                                code="MID_TIE_CLEF_CHANGE",
+                                message=(
+                                    f"Clef changes mid-tie ({prev_sign} -> {sign}) at measure {m_num}, "
+                                    "causing tie lines to cross the clef symbol."
+                                ),
+                                suggestion="Keep the same clef across tied notes and only switch clef on a fresh untied phrase.",
+                            )
+                        )
+                        mid_tie_pen += 8.0
+
+                    # Check 2: Rapid clef whiplash (flip-flop within <= 2 bars)
+                    hist = clef_history[st_num]
+                    if hist:
+                        prev_bar, prev_to, prev_max_m = hist[-1]
+                        bar_gap = m_num - prev_bar
+                        unnecessary_short_treble = prev_to == "G" and sign == "F" and bar_gap <= 2 and prev_max_m <= 69
+                        if (bar_gap <= 2 or unnecessary_short_treble) and whiplash_pen < 18.0:
+                            issues.append(
+                                StaticQaIssue(
+                                    id=f"qa-clef-whiplash-{p_idx}-{st_num}-{m_num}",
+                                    measure=m_num,
+                                    severity="warning",
+                                    code="EXCESSIVE_CLEF_SWITCHING",
+                                    message=(
+                                        f"Frequent clef switching around measures {prev_bar}–{m_num} "
+                                        f"(switched back after {bar_gap} bar{'s' if bar_gap != 1 else ''})."
+                                    ),
+                                    suggestion="Reserve clef changes for sustained phrases (>= 3 bars) or 4+ ledger lines.",
+                                )
+                            )
+                            whiplash_pen += 6.0
+                    bar_max = max(staff_pitches.get(st_num, [60]))
+                    clef_history[st_num].append((m_num, sign, bar_max))
+                cur_clef[st_num] = sign
+
+            # Update max pitch seen during the most recent clef segment (for unnecessary_short_treble check)
+            for st_num, pitches in staff_pitches.items():
+                if not pitches:
+                    continue
+                if clef_history[st_num]:
+                    hb, hs, hmax = clef_history[st_num][-1]
+                    clef_history[st_num][-1] = (hb, hs, max(hmax, max(pitches)))
+
+                active_sign = cur_clef.get(st_num, "G" if p_idx == 0 and st_num == "1" else "F")
+                is_extreme = (active_sign == "F" and max(pitches) >= 74 and min(pitches) >= 67) or (
+                    active_sign == "G" and min(pitches) <= 50 and max(pitches) <= 57
+                )
+                if is_extreme:
+                    extreme_run[st_num].append(m_num)
+                else:
+                    if len(extreme_run[st_num]) >= 2 and ledger_pen < 12.0:
+                        lo_b, hi_b = extreme_run[st_num][0], extreme_run[st_num][-1]
+                        issues.append(
+                            StaticQaIssue(
+                                id=f"qa-ledger-{p_idx}-{st_num}-{lo_b}",
+                                measure=lo_b,
+                                severity="warning",
+                                code="EXTREME_LEDGER_LINES",
+                                message=(
+                                    f"Measures {lo_b}–{hi_b} stay on 5+ ledger lines in "
+                                    f"{'bass' if active_sign == 'F' else 'treble'} clef."
+                                ),
+                                suggestion="Use a phrase-level clef change to improve sight-reading clarity.",
+                            )
+                        )
+                        ledger_pen += 4.0
+                    extreme_run[st_num] = []
+
+        # Flush any trailing extreme ledger-line run at end of piece
+        for st_num, run_bars in extreme_run.items():
+            if len(run_bars) >= 2 and ledger_pen < 12.0:
+                active_sign = cur_clef.get(st_num, "F")
+                issues.append(
+                    StaticQaIssue(
+                        id=f"qa-ledger-{p_idx}-{st_num}-{run_bars[0]}",
+                        measure=run_bars[0],
+                        severity="warning",
+                        code="EXTREME_LEDGER_LINES",
+                        message=(
+                            f"Measures {run_bars[0]}–{run_bars[-1]} stay on 5+ ledger lines in "
+                            f"{'bass' if active_sign == 'F' else 'treble'} clef."
+                        ),
+                        suggestion="Use a phrase-level clef change to improve sight-reading clarity.",
+                    )
+                )
+                ledger_pen += 4.0
+
+    penalty = mid_tie_pen + whiplash_pen + ledger_pen + pedal_pen
+    return penalty, issues
+
+
 def parse_score_bytes(raw_bytes: bytes, filename: str = "score.musicxml") -> ParsedScore:
     lower = filename.lower()
     raw_pedal_events: list[tuple[int, float, int, float]] = []
     raw_tempo_bpm: float | None = None
+    readability_audit: tuple[float, list[StaticQaIssue]] | None = None
     if lower.endswith((".mid", ".midi")):
         s = converter.parseData(raw_bytes, format="midi")
     elif lower.endswith(".krn"):
@@ -209,12 +417,14 @@ def parse_score_bytes(raw_bytes: bytes, filename: str = "score.musicxml") -> Par
         xml_bytes = _extract_musicxml_bytes(raw_bytes, filename)
         raw_pedal_events = _extract_raw_xml_pedal_events(xml_bytes)
         raw_tempo_bpm = _extract_raw_xml_tempo(xml_bytes)
+        readability_audit = _audit_musicxml_readability(xml_bytes)
         s = converter.parseData(xml_bytes.decode("utf-8", errors="replace"), format="musicxml")
     return parse_music21_score(
         s,
         fallback_title=Path(filename).stem,
         raw_pedal_events=raw_pedal_events,
         raw_tempo_bpm=raw_tempo_bpm,
+        readability_audit=readability_audit,
     )
 
 
@@ -223,6 +433,7 @@ def parse_music21_score(
     fallback_title: str = "Untitled Piece",
     raw_pedal_events: list[tuple[int, float, int, float]] | None = None,
     raw_tempo_bpm: float | None = None,
+    readability_audit: tuple[float, list[StaticQaIssue]] | None = None,
 ) -> ParsedScore:
     meta_title = None
     if s.metadata:
@@ -628,7 +839,13 @@ def parse_music21_score(
             )
         )
 
-    qa_score, qa_issues = run_static_qa(raw_notes, measures, score_dynamics, pedal_marks)
+    qa_score, qa_issues = run_static_qa(
+        raw_notes,
+        measures,
+        score_dynamics,
+        pedal_marks,
+        readability_audit=readability_audit,
+    )
     contour_hash = _compute_pitch_contour_hash(raw_notes)
 
     return ParsedScore(
@@ -653,10 +870,15 @@ def run_static_qa(
     measures: list[ScoreMeasure],
     score_dynamics: list[ScoreDynamic],
     pedal_marks: list[ScorePedalMark],
+    readability_audit: tuple[float, list[StaticQaIssue]] | None = None,
 ) -> tuple[float, list[StaticQaIssue]]:
-    """Deterministic music-theory & engraving completeness audit."""
+    """Deterministic music-theory, engraving completeness, and human-readability audit."""
     issues: list[StaticQaIssue] = []
     penalty = 0.0
+    if readability_audit is not None:
+        r_pen, r_issues = readability_audit
+        penalty += r_pen
+        issues.extend(r_issues)
 
     # 1. Measure duration vs time signature check (skip pickup m.1 or final cadence m.last if shorter)
     for idx, m in enumerate(measures):

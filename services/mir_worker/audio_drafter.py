@@ -1471,6 +1471,120 @@ def _inject_musicxml_pedals(
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
+def _plan_lh_clefs(
+    lh_events: list[tuple[float, float, int, float, str | None]],
+    beats_per_bar: int,
+    measure_count: int,
+) -> tuple[bool, dict[int, bool]]:
+    """Plan human-readable Left-Hand clef assignments (Treble vs Bass) at the phrase level.
+
+    Engraving rules (Elaine Gould / conservatory piano standard):
+    1. Never switch clef on a measure whose opening event is a tied continuation from the previous bar
+       (avoids diagonal ties slashing across a clef sign).
+    2. Avoid clef whiplash: do not switch Bass -> Treble for brief 1–2 bar excursions around D4–A4
+       (<= 3 ledger lines above bass clef). Require either a sustained high-register phrase (>= 3 bars)
+       or genuinely extreme bass-clef ledger lines (>= C5 / D5).
+    3. Return Treble -> Bass cleanly on the first untied bar that drops below Bb3 (58) or C4 (60) with low median.
+
+    Returns:
+      - initial_is_treble: whether measure 1 opens in Treble Clef
+      - switches: {measure_num: new_is_treble} for measures > 1 where clef changes
+    """
+    bar_pitches: dict[int, list[int]] = {}
+    bar_starts_tied: dict[int, bool] = {}
+
+    for m_num in range(1, measure_count + 1):
+        m_start = float((m_num - 1) * beats_per_bar)
+        m_end = float(m_num * beats_per_bar)
+        evs = [ev for ev in lh_events if m_start <= ev[0] < m_end]
+        if not evs:
+            continue
+        bar_pitches[m_num] = [ev[2] for ev in evs]
+        first_onset = min(ev[0] for ev in evs)
+        bar_starts_tied[m_num] = any(
+            ev[4] in ("stop", "continue") for ev in evs if abs(ev[0] - first_onset) <= 0.05
+        )
+
+    non_empty_bars = sorted(bar_pitches.keys())
+    if not non_empty_bars:
+        return False, {}
+
+    def _is_comfortable_treble_bar(m_num: int) -> bool:
+        ps = bar_pitches[m_num]
+        return min(ps) >= 60 and max(ps) >= 67
+
+    def _is_extreme_bass_ledger_bar(m_num: int) -> bool:
+        ps = bar_pitches[m_num]
+        return min(ps) >= 67 and max(ps) >= 72
+
+    def _needs_bass_return(m_num: int) -> bool:
+        ps = bar_pitches[m_num]
+        return min(ps) < 58 or (min(ps) < 60 and statistics.median(ps) < 64)
+
+    # 1. Opening clef: open in Treble only if the initial non-empty phrase genuinely lives in treble register
+    first_idx = 0
+    open_treble_run = 0
+    for idx in range(first_idx, min(len(non_empty_bars), first_idx + 4)):
+        if _is_comfortable_treble_bar(non_empty_bars[idx]):
+            open_treble_run += 1
+        else:
+            break
+    initial_is_treble = (open_treble_run >= 2) or _is_extreme_bass_ledger_bar(non_empty_bars[0])
+
+    switches: dict[int, bool] = {}
+    cur_treble = initial_is_treble
+    bars_since_switch = 99
+
+    for idx, m_num in enumerate(non_empty_bars):
+        if m_num == 1:
+            bars_since_switch += 1
+            continue
+        bars_since_switch += 1
+
+        # Never switch clef mid-tie across a barline!
+        if bar_starts_tied.get(m_num, False):
+            continue
+
+        ps = bar_pitches[m_num]
+        lo_p = min(ps)
+        hi_p = max(ps)
+
+        if not cur_treble:
+            # Count consecutive upcoming non-empty bars comfortably in treble register
+            run_len = 0
+            run_max = 0
+            extreme_run = 0
+            for j in range(idx, min(len(non_empty_bars), idx + 4)):
+                mj = non_empty_bars[j]
+                pj = bar_pitches[mj]
+                if min(pj) >= 62 and max(pj) >= 67:
+                    run_len += 1
+                    run_max = max(run_max, max(pj))
+                    if min(pj) >= 65 and max(pj) >= 72:
+                        extreme_run += 1
+                else:
+                    break
+
+            sustained_high_phrase = run_len >= 3 and run_max >= 70
+            sustained_extreme = extreme_run >= 2
+            single_unreadable = lo_p >= 69 and hi_p >= 74  # >= A4..D5 (5+ ledger lines above bass clef)
+
+            if (bars_since_switch >= 2 or single_unreadable) and (
+                sustained_high_phrase or sustained_extreme or single_unreadable
+            ):
+                switches[m_num] = True
+                cur_treble = True
+                bars_since_switch = 0
+        else:
+            # Currently in Treble Clef: return to Bass when notes drop into bass register
+            if _needs_bass_return(m_num) and (bars_since_switch >= 2 or lo_p < 55):
+                switches[m_num] = False
+                cur_treble = False
+                bars_since_switch = 0
+
+    return initial_is_treble, switches
+
+
 def draft_score_from_audio(
     raw_bytes: bytes,
     filename: str,
@@ -1614,18 +1728,9 @@ def draft_score_from_audio(
     lh_part = stream.Part(id="LH")
     rh_part.append(clef.TrebleClef())
 
-    # Choose opening LH clef based on the first non-empty LH measures (standard piano engraving:
-    # high-register intros like Sakamoto / Li Jian / Debussy open both staves in Treble Clef!).
-    first_lh_pitches: list[int] = []
-    for m_probe in range(1, min(measure_count, 10) + 1):
-        ps_start = float((m_probe - 1) * beats_per_bar)
-        ps_end = float(m_probe * beats_per_bar)
-        p_in = [ev[2] for ev in lh_events if ps_start <= ev[0] < ps_end]
-        if p_in:
-            first_lh_pitches = p_in
-            break
-    lh_is_treble = bool(first_lh_pitches and min(first_lh_pitches) >= 60 and max(first_lh_pitches) >= 65)
-    lh_part.append(clef.TrebleClef() if lh_is_treble else clef.BassClef())
+    # Plan phrase-level Left-Hand clef assignments (never mid-tie, no 1-bar clef whiplash)
+    lh_initial_treble, lh_clef_switches = _plan_lh_clefs(lh_events, beats_per_bar, measure_count)
+    lh_part.append(clef.TrebleClef() if lh_initial_treble else clef.BassClef())
 
     notes_written = 0
     last_dyn: str | None = None
@@ -1654,20 +1759,8 @@ def draft_score_from_audio(
         bar_lh = [ev for ev in lh_events if m_start_q <= ev[0] < m_end_q]
         is_ped = m_num in pedal_bars
 
-        # Dynamic LH clef switching (with hysteresis so clef never flickers bar-to-bar):
-        # switch Bass -> Treble when all LH notes sit >= D4 (62) with top >= G4 (67) (avoiding 3-6 ledger lines);
-        # switch Treble -> Bass when any LH note drops < A3 (57) or median drops < C4 (60).
-        if m_num > 1 and bar_lh:
-            lh_pitches = [ev[2] for ev in bar_lh]
-            lh_lo = min(lh_pitches)
-            lh_hi = max(lh_pitches)
-            lh_med = statistics.median(lh_pitches)
-            if not lh_is_treble and lh_lo >= 62 and lh_hi >= 67:
-                m_lh.append(clef.TrebleClef())
-                lh_is_treble = True
-            elif lh_is_treble and (lh_lo < 57 or lh_med < 60):
-                m_lh.append(clef.BassClef())
-                lh_is_treble = False
+        if m_num in lh_clef_switches:
+            m_lh.append(clef.TrebleClef() if lh_clef_switches[m_num] else clef.BassClef())
 
         notes_written += _fill_measure_part(
             bar_rh,

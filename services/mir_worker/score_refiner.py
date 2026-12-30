@@ -311,10 +311,21 @@ def judge_sheet_quality(
 
     if engraving >= 88:
         strengths.append(
-            f"Clean engraving ({round(engraving)}/100) with consistent bar durations and dual-staff layout."
+            f"Clean, readable engraving ({round(engraving)}/100) with consistent bar durations, clefs, and dual-staff layout."
         )
     else:
-        if len(score.qa_issues) > 0:
+        readability_codes = {
+            "MID_TIE_CLEF_CHANGE",
+            "EXCESSIVE_CLEF_SWITCHING",
+            "EXTREME_LEDGER_LINES",
+            "MALFORMED_PEDAL_MARKING",
+        }
+        readability_issues = [i for i in score.qa_issues if i.code in readability_codes]
+        if readability_issues:
+            recommendations.append(
+                f"Resolve {len(readability_issues)} sight-reading engraving issue(s): {readability_issues[0].message}"
+            )
+        elif len(score.qa_issues) > 0:
             recommendations.append(
                 f"Fix {len(score.qa_issues)} static engraving QA issue(s) (bar lengths or extreme register notes)."
             )

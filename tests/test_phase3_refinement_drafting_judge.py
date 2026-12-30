@@ -392,14 +392,15 @@ def test_audio_drafter_compound_durations_rubato_dp_and_pedal_brackets():
 
     # Dynamic LH clef switching: high-register LH intro opens in Treble Clef (G) and switches to Bass (F)
     import services.mir_worker.audio_drafter as ad_mod
+    from services.mir_worker.audio_drafter import _plan_lh_clefs
 
     clef_notes: list[PerformedNote] = []
     for bar in range(4):
         for beat in range(4):
             t_on = (bar * 4 + beat) * 0.5 + 0.2
             if bar < 2:
-                clef_notes.append(PerformedNote(midi=65, onset_sec=t_on, offset_sec=t_on + 0.42, velocity=74.0))
-                clef_notes.append(PerformedNote(midi=77, onset_sec=t_on, offset_sec=t_on + 0.42, velocity=82.0))
+                clef_notes.append(PerformedNote(midi=69, onset_sec=t_on, offset_sec=t_on + 0.42, velocity=74.0))
+                clef_notes.append(PerformedNote(midi=81, onset_sec=t_on, offset_sec=t_on + 0.42, velocity=82.0))
             else:
                 clef_notes.append(PerformedNote(midi=45, onset_sec=t_on, offset_sec=t_on + 0.42, velocity=84.0))
                 clef_notes.append(PerformedNote(midi=69, onset_sec=t_on, offset_sec=t_on + 0.42, velocity=82.0))
@@ -415,6 +416,58 @@ def test_audio_drafter_compound_durations_rubato_dp_and_pedal_brackets():
     ]
     assert lh_clefs[0] == "G"
     assert "F" in lh_clefs[1:]
+
+    # Phrase-level LH clef planner NEVER switches clef mid-tie or for a brief D4-A4 chord
+    tied_ballad_lh = [
+        (0.0, 1.0, 50, 80.0, None),       # m.1 beat 0: D3
+        (1.0, 3.0, 62, 74.0, "start"),    # m.1 beat 1: [D4+F4+A4] tied into m.2
+        (1.0, 3.0, 65, 74.0, "start"),
+        (1.0, 3.0, 69, 74.0, "start"),
+        (4.0, 4.0, 62, 74.0, "stop"),     # m.2: tied continuation only!
+        (4.0, 4.0, 65, 74.0, "stop"),
+        (4.0, 4.0, 69, 74.0, "stop"),
+        (8.0, 1.0, 48, 80.0, None),       # m.3 beat 0: C3
+        (9.0, 3.0, 60, 74.0, None),       # m.3 beat 1: [C4+E4+G4]
+    ]
+    init_tr, sw = _plan_lh_clefs(tied_ballad_lh, beats_per_bar=4, measure_count=3)
+    assert init_tr is False
+    assert sw == {}
+
+    # Sheet quality reviewer catches human sight-reading defects: mid-tie clef change, whiplash, nested pedals
+    bad_engraving_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="LH"><part-name>LH</part-name></score-part></part-list>
+  <part id="LH">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <direction placement="below"><direction-type><pedal type="start" line="yes" sign="yes"/></direction-type></direction>
+      <note><pitch><step>D</step><octave>3</octave></pitch><duration>4</duration><type>quarter</type></note>
+      <note><pitch><step>A</step><octave>4</octave></pitch><duration>12</duration><tie type="start"/><type>half</type><dot/></note>
+    </measure>
+    <measure number="2">
+      <attributes><clef><sign>G</sign><line>2</line></clef></attributes>
+      <direction placement="below"><direction-type><pedal type="start" line="yes" sign="yes"/></direction-type></direction>
+      <note><pitch><step>A</step><octave>4</octave></pitch><duration>16</duration><tie type="stop"/><type>whole</type></note>
+    </measure>
+    <measure number="3">
+      <attributes><clef><sign>F</sign><line>4</line></clef></attributes>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>16</duration><type>whole</type></note>
+      <direction placement="below"><direction-type><pedal type="stop" line="yes"/></direction-type></direction>
+    </measure>
+  </part>
+</score-partwise>"""
+    parsed_bad = parse_score_bytes(bad_engraving_xml, "bad_clef.musicxml")
+    bad_codes = {iss.code for iss in parsed_bad.qa_issues}
+    assert "MID_TIE_CLEF_CHANGE" in bad_codes
+    assert "EXCESSIVE_CLEF_SWITCHING" in bad_codes
+    assert "MALFORMED_PEDAL_MARKING" in bad_codes
+    q_bad = judge_sheet_quality(parsed_bad)
+    assert q_bad["axes"]["engravingCleanliness"] <= 82.0
+    assert any("sight-reading" in rec.lower() for rec in q_bad["recommendations"])
 
 
 def test_ghibli_reverie_and_open_catalog_search():
