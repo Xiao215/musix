@@ -662,10 +662,17 @@ def _decompose_clean_durations(
                 ) + _decompose_clean_durations(end - next_beat, next_beat, 3, False)
 
     parts: list[float] = []
+    # In simple meters (2/4, 3/4, 4/4), Elaine Gould prohibits dotted rests (quarter., eighth.)
+    # because they obscure internal beat boundaries; use pure binary rest units instead.
+    pick_pool = (
+        [4.0, 2.0, 1.0, 0.5, 0.25]
+        if (is_rest and beats_per_bar in (2, 3, 4))
+        else valid
+    )
     for _ in range(6):
         if rem < 0.24:
             break
-        pick = next((v for v in valid if v <= rem + 1e-4), 0.25)
+        pick = next((v for v in pick_pool if v <= rem + 1e-4), 0.25)
         parts.append(pick)
         rem = round((rem - pick) * 4.0) / 4.0
     return parts or [0.25]
@@ -726,6 +733,10 @@ def _expand_cross_bar_ties(
             bar_idx = int(cur // beats_per_bar)
             bar_end = float((bar_idx + 1) * beats_per_bar)
             take = min(rem, bar_end - cur)
+            # Drop tiny <= 16th-note spillover tails crossing a barline (neural offset jitter)
+            # instead of engraving noisy cross-bar 16th-note tie stubs.
+            if segments and take <= 0.25 + 1e-4:
+                break
             if take >= 0.25:
                 segments.append((cur, take))
             cur = bar_end
@@ -1269,15 +1280,22 @@ def _extract_expressive_markings(
     beats_per_bar: int,
 ) -> tuple[set[float], set[float], set[float], set[float], set[float], set[float]]:
     """Derive staccato, accent, and rolled-chord (arpeggio) onset sets directly from raw audio timings & velocities."""
-    long_pedals = [p for p in pedals if p.offset_sec - p.onset_sec >= 0.35]
+    # Include quick syncopated half-pedals (>= 0.12s) when guarding against false staccato marks:
+    # a note struck while the damper pedal is down rings legato even if the finger lifts early.
+    active_pedals = [p for p in pedals if p.offset_sec - p.onset_sec >= 0.12]
 
     def _is_pedaled(sec: float) -> bool:
-        return any((p.onset_sec - 0.22) <= sec <= (p.offset_sec - 0.10) for p in long_pedals)
+        return any((p.onset_sec - 0.20) <= sec <= (p.offset_sec - 0.06) for p in active_pedals)
 
     # Map raw PerformedNotes onto (snapped_q, midi) buckets so we know true finger durations & roll spreads
     raw_by_key: dict[tuple[float, int], list[PerformedNote]] = defaultdict(list)
     all_vels = [n.velocity for n in notes]
     vel_spread = (max(all_vels) - min(all_vels)) if all_vels else 0.0
+    global_med_dur = (
+        statistics.median([max(0.02, n.offset_sec - n.onset_sec) for n in notes])
+        if notes
+        else 0.25
+    )
 
     for n in notes:
         if len(tracked_beats) >= 4:
@@ -1322,12 +1340,11 @@ def _extract_expressive_markings(
                 durs = [max(0.02, r.offset_sec - r.onset_sec) for r in matched_raw]
                 med_dur = statistics.median(durs)
                 med_onset = statistics.median(r.onset_sec for r in matched_raw)
-                # Crisp detached staccato: very short raw finger release in an unpedaled moment
-                if (
-                    not _is_pedaled(med_onset)
-                    and med_dur <= min(0.14, slot_sec * 0.36)
-                    and slot_q >= 0.5
-                ):
+                # Crisp detached staccato: genuinely short dry release relative to both the slot
+                # and the recording's own baseline key-release duration (prevents staccato floods
+                # on recordings where neural key-off estimates are uniformly brief under half-pedaling).
+                stacc_thresh = min(0.11, slot_sec * 0.28, max(0.045, global_med_dur * 0.65))
+                if not _is_pedaled(med_onset) and med_dur <= stacc_thresh and slot_q >= 0.5:
                     stacc.add(q_key)
 
                 # Rolled chord (arpeggiate): >=3 distinct pitches with >=26ms monotonic onset spread
@@ -2025,7 +2042,7 @@ def _plan_rh_ottava(
             continue
 
         ps = bar_pitches[m_start]
-        if not (min(ps) >= 74 and max(ps) >= 86):
+        if not (min(ps) >= 72 and max(ps) >= 86):
             idx += 1
             continue
 
@@ -2037,8 +2054,9 @@ def _plan_rh_ottava(
             if nxt_m - non_empty[end_idx] > 2:
                 break
             nps = bar_pitches[nxt_m]
-            # Always continue through a tied release bar, or while notes remain comfortably high
-            if bar_starts_tied.get(nxt_m, False) or (min(nps) >= 72 and max(nps) >= 81):
+            # Never keep 8va active over a bar containing notes < C5 (72), even on a tied release,
+            # because notes below C5 under 8va are engraved on unreadable low ledger lines below treble.
+            if min(nps) >= 72 and (bar_starts_tied.get(nxt_m, False) or max(nps) >= 81):
                 end_idx += 1
                 peak = max(peak, max(nps))
             else:
@@ -2120,29 +2138,37 @@ def _inject_musicxml_ottava(xml_bytes: bytes, ottava_spans: list[tuple[int, int]
 _DIATONIC_STEP_IDX = {"C": 0, "D": 1, "E": 2, "F": 3, "G": 4, "A": 5, "B": 6}
 
 
-def _apply_gould_stem_directions(part: stream.Part, initial_is_treble: bool = True) -> None:
+def _apply_gould_stem_directions(
+    part: stream.Part,
+    initial_is_treble: bool = True,
+    ottava_bars: set[int] | None = None,
+) -> None:
     """Apply Elaine Gould's furthest-from-middle-line stem rule across single notes, chords, and beams.
 
     - Single notes / chords: furthest notehead from middle line (B4 in treble, D3 in bass) decides;
       notes on or equidistant around the middle line default to stem down.
     - Beamed groups: the note furthest from the middle line across the whole beam group decides,
       preventing music21's default heuristic from pushing high treble beams above the staff.
+    - Inside 8va measures, uses exact written visual staff position (1 octave = 7 diatonic steps lower).
     """
     cur_mid = 34 if initial_is_treble else 22  # B4 = 4*7+6 = 34 (Treble), D3 = 3*7+1 = 22 (Bass)
+    oct_bars = ottava_bars or set()
 
-    def _diatonic_positions(el: note.Note | chord.Chord) -> list[int]:
+    def _diatonic_positions(el: note.Note | chord.Chord, shift_oct: int = 0) -> list[int]:
         pitches = [el.pitch] if isinstance(el, note.Note) else list(el.pitches)
         out: list[int] = []
         for p in pitches:
             step_i = _DIATONIC_STEP_IDX.get(p.step, 0)
-            oct_i = p.octave if p.octave is not None else 4
+            oct_i = (p.octave if p.octave is not None else 4) - shift_oct
             out.append(oct_i * 7 + step_i)
         return out
 
-    def _choose_dir(elements: list[note.Note | chord.Chord], mid_line: int) -> str:
+    def _choose_dir(
+        elements: list[note.Note | chord.Chord], mid_line: int, shift_oct: int = 0
+    ) -> str:
         positions: list[int] = []
         for el in elements:
-            positions.extend(_diatonic_positions(el))
+            positions.extend(_diatonic_positions(el, shift_oct=shift_oct))
         if not positions:
             return "down"
         max_above = max(pos - mid_line for pos in positions)
@@ -2162,11 +2188,14 @@ def _apply_gould_stem_directions(part: stream.Part, initial_is_treble: bool = Tr
             elif isinstance(cl, clef.BassClef):
                 cur_mid = 22
 
+        m_num = int(m_obj.number) if m_obj.number is not None else 0
+        shift_oct = 1 if m_num in oct_bars else 0
+
         beam_grp: list[note.Note | chord.Chord] = []
         for el in m_obj.notesAndRests:
             if not isinstance(el, (note.Note, chord.Chord)):
                 if beam_grp:
-                    d_str = _choose_dir(beam_grp, cur_mid)
+                    d_str = _choose_dir(beam_grp, cur_mid, shift_oct=shift_oct)
                     for b_el in beam_grp:
                         b_el.stemDirection = d_str
                     beam_grp = []
@@ -2174,7 +2203,7 @@ def _apply_gould_stem_directions(part: stream.Part, initial_is_treble: bool = Tr
 
             if float(el.quarterLength) >= 4.0:
                 if beam_grp:
-                    d_str = _choose_dir(beam_grp, cur_mid)
+                    d_str = _choose_dir(beam_grp, cur_mid, shift_oct=shift_oct)
                     for b_el in beam_grp:
                         b_el.stemDirection = d_str
                     beam_grp = []
@@ -2184,7 +2213,7 @@ def _apply_gould_stem_directions(part: stream.Part, initial_is_treble: bool = Tr
             b_type = b1.type if b1 is not None else None
             if b_type == "start":
                 if beam_grp:
-                    d_str = _choose_dir(beam_grp, cur_mid)
+                    d_str = _choose_dir(beam_grp, cur_mid, shift_oct=shift_oct)
                     for b_el in beam_grp:
                         b_el.stemDirection = d_str
                 beam_grp = [el]
@@ -2192,20 +2221,20 @@ def _apply_gould_stem_directions(part: stream.Part, initial_is_treble: bool = Tr
                 beam_grp.append(el)
             elif b_type == "stop" and beam_grp:
                 beam_grp.append(el)
-                d_str = _choose_dir(beam_grp, cur_mid)
+                d_str = _choose_dir(beam_grp, cur_mid, shift_oct=shift_oct)
                 for b_el in beam_grp:
                     b_el.stemDirection = d_str
                 beam_grp = []
             else:
                 if beam_grp:
-                    d_str = _choose_dir(beam_grp, cur_mid)
+                    d_str = _choose_dir(beam_grp, cur_mid, shift_oct=shift_oct)
                     for b_el in beam_grp:
                         b_el.stemDirection = d_str
                     beam_grp = []
-                el.stemDirection = _choose_dir([el], cur_mid)
+                el.stemDirection = _choose_dir([el], cur_mid, shift_oct=shift_oct)
 
         if beam_grp:
-            d_str = _choose_dir(beam_grp, cur_mid)
+            d_str = _choose_dir(beam_grp, cur_mid, shift_oct=shift_oct)
             for b_el in beam_grp:
                 b_el.stemDirection = d_str
 
@@ -2441,6 +2470,18 @@ def draft_score_from_audio(
                 pedal_bars.add(bm)
 
     rh_raw, lh_raw = _split_hands_continuity(quantized)
+    # Prevent physically impossible same-beat identical-MIDI key collisions across RH & LH
+    rh_keys = {(round(o * 4.0) / 4.0, mv): vel for o, _, mv, vel in rh_raw}
+    lh_keys = {(round(o * 4.0) / 4.0, mv): vel for o, _, mv, vel in lh_raw}
+    shared_keys = set(rh_keys.keys()) & set(lh_keys.keys())
+    if shared_keys:
+        keep_in_rh = {k for k in shared_keys if k[1] >= 60}
+        rh_raw = [
+            ev for ev in rh_raw if (round(ev[0] * 4.0) / 4.0, ev[2]) not in (shared_keys - keep_in_rh)
+        ]
+        lh_raw = [
+            ev for ev in lh_raw if (round(ev[0] * 4.0) / 4.0, ev[2]) not in keep_in_rh
+        ]
     rh_stacc, lh_stacc, rh_acc, lh_acc, rh_arp, lh_arp = _extract_expressive_markings(
         notes, pedals, tracked_beats, beat_sec, t0, rh_raw, lh_raw, beats_per_bar
     )
@@ -2530,10 +2571,16 @@ def draft_score_from_audio(
         rh_part.append(m_rh)
         lh_part.append(m_lh)
 
-    for p_beam, init_tr in ((rh_part, True), (lh_part, lh_initial_treble)):
+    rh_ottava_spans = _plan_rh_ottava(rh_events, beats_per_bar, measure_count)
+    rh_ottava_bars = {m for s, e in rh_ottava_spans for m in range(s, e + 1)}
+
+    for p_beam, init_tr, oct_b in (
+        (rh_part, True, rh_ottava_bars),
+        (lh_part, lh_initial_treble, None),
+    ):
         try:
             p_beam.makeBeams(inPlace=True, setStemDirections=False)
-            _apply_gould_stem_directions(p_beam, initial_is_treble=init_tr)
+            _apply_gould_stem_directions(p_beam, initial_is_treble=init_tr, ottava_bars=oct_b)
         except Exception:
             pass
 
@@ -2554,7 +2601,6 @@ def draft_score_from_audio(
         xml_bytes, pedal_spans_q, beats_per_bar, measure_count, tap_pedals_q=tap_pedals_q
     )
     xml_bytes = _merge_rh_lh_to_piano_grand_staff(xml_bytes)
-    rh_ottava_spans = _plan_rh_ottava(rh_events, beats_per_bar, measure_count)
     xml_bytes = _inject_musicxml_ottava(xml_bytes, rh_ottava_spans)
 
     parsed = parse_score_bytes(xml_bytes, f"{sc.metadata.title}.musicxml")

@@ -769,3 +769,14 @@ def test_concert_engraving_standards() -> None:
     _apply_gould_stem_directions(p_tr, initial_is_treble=True)
     # E5 is +3 steps above B4 vs A4 -1 step below -> entire beamed group must go DOWN
     assert all(n.stemDirection == "down" for n in m_tr.notes)
+
+    # 7. No dotted rests in simple 4/4 meter, and 8va never extends over a bar dropping below C5 (72)
+    assert _decompose_clean_durations(1.5, cursor=0.0, beats_per_bar=4, is_rest=True) == [1.0, 0.5]
+    assert _decompose_clean_durations(0.75, cursor=1.0, beats_per_bar=4, is_rest=True) == [0.5, 0.25]
+    plunging_rh = [
+        (0.0, 2.0, 88, 80.0, None),       # m.1 E6
+        (2.0, 2.0, 91, 82.0, "start"),    # m.1 G6 tied into m.2
+        (4.0, 1.0, 91, 82.0, "stop"),     # m.2 beat 0 tied release G6
+        (5.0, 3.0, 53, 74.0, None),       # m.2 plunges to F3 (< C5)!
+    ]
+    assert _plan_rh_ottava(plunging_rh, beats_per_bar=4, measure_count=2) == []
