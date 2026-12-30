@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { buildTimedNoteheads, sampleFireflyRibbon, type IndexedNotehead } from "./utils/scoreFx";
+import {
+  buildTimedNoteheads,
+  computeActiveNoteGlows,
+  sampleFireflyRibbon,
+  type IndexedNotehead,
+  type TimedNotehead,
+} from "./utils/scoreFx";
 
 describe("scoreFx pickup-measure & sequential alignment", () => {
   it("keeps OSMD pickup-renumbered scores (MeasureNumber 0,1,2...) 1-to-1 synced with 1-based measureTimings", () => {
@@ -69,5 +75,28 @@ describe("scoreFx pickup-measure & sequential alignment", () => {
         expect(points).toHaveLength(0);
       }
     }
+  });
+
+  it("illuminates ONLY the clicked note/chord on seek jump without lighting previous finished notes", () => {
+    const notes: TimedNotehead[] = [
+      // Previous bar's beat-2 quarter + final 16th ending right at barline t=4.0
+      { id: 1, measureIndex: 0, measure: 1, relStart: 0.5, relEnd: 1.0, cx: 200, cy: 100, staffIdx: 0, isGrace: false, startSec: 3.0, endSec: 4.0 },
+      { id: 2, measureIndex: 0, measure: 1, relStart: 0.875, relEnd: 1.0, cx: 280, cy: 120, staffIdx: 0, isGrace: false, startSec: 3.75, endSec: 4.0 },
+      { id: 3, measureIndex: 0, measure: 1, relStart: 0.5, relEnd: 1.0, cx: 200, cy: 220, staffIdx: 1, isGrace: false, startSec: 3.0, endSec: 4.0 },
+      // Clicked downbeat of bar 2 at t=4.0
+      { id: 4, measureIndex: 1, measure: 2, relStart: 0, relEnd: 0.5, cx: 340, cy: 95, staffIdx: 0, isGrace: false, startSec: 4.0, endSec: 5.0 },
+      { id: 5, measureIndex: 1, measure: 2, relStart: 0, relEnd: 0.5, cx: 340, cy: 240, staffIdx: 1, isGrace: false, startSec: 4.0, endSec: 5.0 },
+    ];
+
+    // Jump directly to t=4.0 (seekAnchorSec=4.0): previous notes ending at 4.0 must NOT glow or light up!
+    const onJump = computeActiveNoteGlows(notes, 4.0, true, 4.0);
+    expect(Array.from(onJump.litIds).sort()).toEqual([4, 5]);
+    expect(onJump.glowingNotes.map((g) => g.note.id).sort()).toEqual([4, 5]);
+
+    // Continuous playback crossing t=4.05 (seekAnchorSec=0): litIds stay strictly on [4, 5], while
+    // previous notes keep only a soft fading bloom (not solid ink)
+    const duringPlay = computeActiveNoteGlows(notes, 4.05, true, 0.0);
+    expect(Array.from(duringPlay.litIds).sort()).toEqual([4, 5]);
+    expect(duringPlay.glowingNotes.some((g) => g.note.id === 2)).toBe(true);
   });
 });

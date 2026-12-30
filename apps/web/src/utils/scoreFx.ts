@@ -41,6 +41,7 @@ interface CanvasFxState {
   embers: EmberParticle[];
   triggeredIds: Set<number>;
   lastPlayTime: number;
+  seekAnchorSec: number;
   lastFrameMs: number;
 }
 
@@ -54,6 +55,7 @@ function getFxState(canvas: HTMLCanvasElement): CanvasFxState {
       embers: [],
       triggeredIds: new Set(),
       lastPlayTime: -1,
+      seekAnchorSec: -1,
       lastFrameMs: performance.now(),
     };
     fxStateMap.set(canvas, st);
@@ -560,6 +562,56 @@ function spawnEmbers(state: CanvasFxState, note: TimedNotehead) {
 }
 
 /**
+ * Determine which noteheads should be illuminated and/or carry a fading radial bloom at `playTime`.
+ * Strictly excludes already-finished notes ending at or before `playTime` from notehead illumination,
+ * and suppresses pre-seek afterglow tails so jumping to a clicked note lights only the exact chord there.
+ */
+export function computeActiveNoteGlows(
+  timedNotes: TimedNotehead[],
+  playTime: number,
+  isPlaying: boolean,
+  seekAnchorSec: number
+): {
+  glowingNotes: Array<{ note: TimedNotehead; alpha: number }>;
+  litIds: Set<number>;
+  focusY: number | null;
+} {
+  const glowTailSec = 0.45;
+  const glowingNotes: Array<{ note: TimedNotehead; alpha: number }> = [];
+  const litIds = new Set<number>();
+  let focusY: number | null = null;
+
+  for (const n of timedNotes) {
+    if (n.startSec > playTime + 0.015) break;
+    const strikeAge = playTime - n.startSec;
+    const noteDur = Math.max(0.01, n.endSec - n.startSec);
+    // Stop illumination just before the boundary so a note ending at barline t never overlaps the new beat at t
+    const effEndSec = n.startSec + Math.max(0.008, noteDur - Math.min(0.005, noteDur * 0.15));
+    const ageFromEnd = playTime - effEndSec;
+
+    if (ageFromEnd <= 0) {
+      // Currently sounding note
+      const alpha = strikeAge < 0 ? Math.max(0, 1 + strikeAge / 0.015) : 1.0;
+      if (alpha > 0.03) {
+        glowingNotes.push({ note: n, alpha });
+        if (strikeAge >= -0.012) {
+          litIds.add(n.id);
+          if (focusY === null) focusY = n.cy;
+        }
+      }
+    } else if (isPlaying && ageFromEnd <= glowTailSec && n.endSec > seekAnchorSec + 0.01) {
+      // Smooth post-release afterglow ONLY for notes that actually finished after the last seek
+      const alpha = Math.max(0, 1 - ageFromEnd / glowTailSec);
+      if (alpha > 0.03) {
+        glowingNotes.push({ note: n, alpha });
+      }
+    }
+  }
+
+  return { glowingNotes, litIds, focusY };
+}
+
+/**
  * Render one 60fps frame of Option 2: Firefly & Embers (流萤火星).
  * Golden (RH) & sapphire (LH) fireflies leap note-to-note in graceful parabolas;
  * struck noteheads illuminate softly and release rising glowing embers that curl upward and dissolve.
@@ -591,57 +643,50 @@ export function renderScoreFxFrame(params: {
     state.embers.length = 0;
     state.triggeredIds.clear();
     state.lastPlayTime = playTime;
+    state.seekAnchorSec = playTime;
     canvas.style.opacity = "0";
     return { nextLit: new Set(), activeY: null };
   }
 
-  // Detect seek jump (backward or large forward jump) and reset ember triggers cleanly
-  if (state.lastPlayTime >= 0 && (playTime < state.lastPlayTime - 0.05 || playTime - state.lastPlayTime > 0.6)) {
+  // Detect seek jump (backward, large forward jump, or paused scrub) and anchor glow suppression cleanly
+  const isSeekJump =
+    state.lastPlayTime < 0 ||
+    playTime < state.lastPlayTime - 0.05 ||
+    playTime - state.lastPlayTime > 0.6;
+  if (isSeekJump) {
     state.triggeredIds.clear();
     state.embers.length = 0;
+    state.seekAnchorSec = playTime;
+  } else if (!isPlaying) {
+    state.seekAnchorSec = playTime;
   }
   const prevPlay = state.lastPlayTime;
   state.lastPlayTime = playTime;
 
-  const glowTailSec = 0.68;
-  const glowingNotes: Array<{ note: TimedNotehead; alpha: number }> = [];
-  const nextLit = new Set<number>();
-  let focusY: number | null = null;
-
-  for (const n of timedNotes) {
-    if (n.startSec > playTime + 0.03) break;
-    const strikeAge = playTime - n.startSec;
-
-    // Emit rising embers on the exact moment each note strikes during playback
-    if (
-      isPlaying &&
-      strikeAge >= 0 &&
-      strikeAge < 0.25 &&
-      !state.triggeredIds.has(n.id) &&
-      (prevPlay < 0 || n.startSec >= prevPlay - 0.05)
-    ) {
-      state.triggeredIds.add(n.id);
-      spawnEmbers(state, n);
-    }
-
-    const ageFromEnd = playTime - n.endSec;
-    if (ageFromEnd > glowTailSec) continue;
-
-    let alpha = 1.0;
-    if (strikeAge < 0) {
-      alpha = 1 + strikeAge / 0.03;
-    } else if (ageFromEnd > 0) {
-      alpha = Math.max(0, 1 - ageFromEnd / glowTailSec);
-    }
-
-    if (alpha > 0.03) {
-      glowingNotes.push({ note: n, alpha });
-      if (strikeAge >= -0.02 && ageFromEnd <= 0.08) {
-        nextLit.add(n.id);
-        if (focusY === null) focusY = n.cy;
+  // Emit rising embers on the exact moment each note strikes during continuous playback
+  if (isPlaying && !isSeekJump) {
+    for (const n of timedNotes) {
+      if (n.startSec > playTime + 0.02) break;
+      const strikeAge = playTime - n.startSec;
+      if (
+        strikeAge >= 0 &&
+        strikeAge < 0.25 &&
+        !state.triggeredIds.has(n.id) &&
+        (prevPlay < 0 || n.startSec >= prevPlay - 0.05)
+      ) {
+        state.triggeredIds.add(n.id);
+        spawnEmbers(state, n);
       }
     }
   }
+
+  const { glowingNotes, litIds: nextLit, focusY: initialFocusY } = computeActiveNoteGlows(
+    timedNotes,
+    playTime,
+    isPlaying,
+    state.seekAnchorSec
+  );
+  let focusY = initialFocusY;
 
   // Update ember physics (gentle upward drift + sinusoidal breeze curl + smooth 消逝 fade)
   if (isPlaying || state.embers.length > 0) {
