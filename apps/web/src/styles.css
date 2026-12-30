@@ -2336,14 +2336,139 @@ textarea:focus-visible {
 }
 
 .sheet-page-container {
-  max-width: 1220px;
+  max-width: 1360px;
   width: 100%;
   margin: 0 auto;
-  padding: 20px 28px 44px;
+  padding: 18px 24px 44px;
   display: flex;
   flex-direction: column;
   gap: 16px;
   min-width: 0;
+}
+
+.sheet-workspace-grid {
+  display: grid;
+  grid-template-columns: 184px minmax(0, 1fr);
+  gap: 22px;
+  align-items: start;
+  min-width: 0;
+}
+
+.sheet-side-rail {
+  position: sticky;
+  top: 74px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 14px;
+  min-width: 0;
+}
+
+.sheet-rail-back {
+  justify-content: flex-start;
+  padding-left: 6px;
+  color: var(--ink-secondary);
+}
+
+.sheet-rail-segmented {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.sheet-rail-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.sheet-rail-seg-btn:hover {
+  color: var(--ink-primary);
+}
+
+.sheet-rail-seg-btn.active {
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.06);
+}
+
+.sheet-rail-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.sheet-rail-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-muted);
+}
+
+.sheet-rail-xml {
+  justify-content: center;
+  width: 100%;
+}
+
+.sheet-page-main {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+@media (max-width: 960px) {
+  .sheet-workspace-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .sheet-side-rail {
+    position: static;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border-hairline);
+  }
+
+  .sheet-rail-segmented {
+    flex-direction: row;
+    width: auto;
+  }
+
+  .sheet-rail-seg-btn {
+    width: auto;
+    padding: 5px 10px;
+  }
+
+  .sheet-rail-section {
+    border-top: 0;
+    padding-top: 0;
+  }
+
+  .sheet-rail-xml {
+    width: auto;
+    margin-left: auto;
+  }
 }
 
 .sheet-page-header {

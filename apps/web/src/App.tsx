@@ -1388,41 +1388,65 @@ export function App() {
             />
           )}
 
-          {/* VIEW 2: SHEET VIEW (Full-Width Engraved Score Reading, Concert Grand Playback, Overlays, AI) */}
+          {/* VIEW 2: SHEET VIEW (Engraved Score Reading with Slim Sticky Left Side Rail) */}
           {view === "sheet" && (
             <main className="sheet-page-container">
               {activeWork && activeEdition ? (
-                <>
-                  <div className="sheet-page-header" style={{ alignItems: "center" }}>
-                    <div className="sheet-page-title-block" style={{ gap: 6 }}>
-                      <div className="sheet-breadcrumb-row">
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          onClick={() => setView("library")}
-                          style={{ paddingLeft: 4 }}
-                        >
-                          <ArrowLeft size={14} />
-                          Sheets
-                        </button>
-                        {activeWork.editions.length > 1 && (
-                          <div className="edition-chip-row" style={{ marginTop: 0 }}>
-                            {activeWork.editions.map((ed) => (
-                              <button
-                                key={ed.id}
-                                type="button"
-                                className={`edition-chip ${
-                                  activeEdition.id === ed.id ? "active" : ""
-                                }`}
-                                onClick={() => handleSelectWork(activeWork, ed.id)}
-                              >
-                                {ed.label}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
+                <div className="sheet-workspace-grid">
+                  <aside className="sheet-side-rail" aria-label="Sheet controls">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm sheet-rail-back"
+                      onClick={() => setView("library")}
+                    >
+                      <ArrowLeft size={14} />
+                      Sheets
+                    </button>
 
+                    <div className="sheet-rail-segmented" role="tablist" aria-label="Sheet mode">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected
+                        className="sheet-rail-seg-btn active"
+                        onClick={() => setView("sheet")}
+                      >
+                        <FileMusic size={14} />
+                        Score
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={false}
+                        className="sheet-rail-seg-btn"
+                        onClick={() => setView("practice")}
+                      >
+                        <AudioWaveform size={14} />
+                        Practice
+                      </button>
+                    </div>
+
+                    {activeWork.editions.length > 1 && (
+                      <div className="sheet-rail-section">
+                        <div className="sheet-rail-label">Editions</div>
+                        <div className="edition-chip-row" style={{ marginTop: 0 }}>
+                          {activeWork.editions.map((ed) => (
+                            <button
+                              key={ed.id}
+                              type="button"
+                              className={`edition-chip ${
+                                activeEdition.id === ed.id ? "active" : ""
+                              }`}
+                              onClick={() => handleSelectWork(activeWork, ed.id)}
+                            >
+                              {ed.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="sheet-rail-section">
                       <TagPicker
                         work={activeWork}
                         allTags={allTags}
@@ -1443,104 +1467,81 @@ export function App() {
                       />
                     </div>
 
-                    <div className="sheet-page-actions">
-                      <div className="nav-segmented" role="tablist" aria-label="Sheet mode">
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected
-                          className="nav-seg-btn active"
-                          onClick={() => setView("sheet")}
-                        >
-                          <FileMusic size={13.5} />
-                          Score
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={false}
-                          className="nav-seg-btn"
-                          onClick={() => setView("practice")}
-                        >
-                          <AudioWaveform size={13.5} />
-                          Practice
-                        </button>
-                      </div>
+                    <a
+                      className="btn btn-sm sheet-rail-xml"
+                      href={getEditionMusicXmlDownloadUrl(activeEdition.id)}
+                      download
+                      title="Download MusicXML"
+                    >
+                      <Download size={13.5} />
+                      Export XML
+                    </a>
+                  </aside>
 
-                      <a
-                        className="btn btn-sm"
-                        href={getEditionMusicXmlDownloadUrl(activeEdition.id)}
-                        download
-                        title="Download MusicXML"
-                      >
-                        <Download size={13.5} />
-                        XML
-                      </a>
-                    </div>
-                  </div>
-
-                  {studioNotice && (
-                    <div className="alert-banner info">
-                      <span style={{ flex: "1 1 240px" }}>{studioNotice}</span>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        style={{ flexShrink: 0 }}
-                        onClick={() => setStudioNotice(null)}
-                      >
-                        Dismiss
-                      </button>
-                    </div>
-                  )}
-
-                  {audioError && (
-                    <div className="alert-banner error" role="alert">
-                      <span className="alert-banner-msg">
-                        <AlertCircle size={14} style={{ flexShrink: 0 }} />
-                        <span>{audioError}</span>
-                      </span>
-                      <div className="alert-banner-actions">
+                  <div className="sheet-page-main">
+                    {studioNotice && (
+                      <div className="alert-banner info">
+                        <span style={{ flex: "1 1 240px" }}>{studioNotice}</span>
                         <button
                           type="button"
                           className="btn btn-sm"
-                          onClick={() => {
-                            setAudioError(null);
-                            setConcertSamplerFailed(false);
-                            void playGrandAt(playTime);
-                          }}
+                          style={{ flexShrink: 0 }}
+                          onClick={() => setStudioNotice(null)}
                         >
-                          <RefreshCw size={12} />
-                          Retry Audio
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-icon"
-                          aria-label="Dismiss audio error"
-                          onClick={() => setAudioError(null)}
-                        >
-                          <X size={13} />
+                          Dismiss
                         </button>
                       </div>
-                    </div>
-                  )}
+                    )}
 
-                  {/* Full-width Engraved Sheet Music with Sleek Sticky Top Playback Bar */}
-                  <ScoreViewer
-                    workTitle={activeWork.title}
-                    composer={activeWork.composer}
-                    edition={activeEdition}
-                    musicXml={musicXml}
-                    loadingXml={loadingXml}
-                    zoom={scoreZoom}
-                    fullscreen={scoreFullscreen}
-                    onToggleFullscreen={() => setScoreFullscreen((v) => !v)}
-                    topBar={renderTopPlaybackBar(false)}
-                    playTime={playTime}
-                    isPlaying={isPlaying}
-                    measureTimings={previewPlan?.measureTimings}
-                    onSeekTime={(sec) => handleScrub(sec)}
-                  />
-                </>
+                    {audioError && (
+                      <div className="alert-banner error" role="alert">
+                        <span className="alert-banner-msg">
+                          <AlertCircle size={14} style={{ flexShrink: 0 }} />
+                          <span>{audioError}</span>
+                        </span>
+                        <div className="alert-banner-actions">
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              setAudioError(null);
+                              setConcertSamplerFailed(false);
+                              void playGrandAt(playTime);
+                            }}
+                          >
+                            <RefreshCw size={12} />
+                            Retry Audio
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-icon"
+                            aria-label="Dismiss audio error"
+                            onClick={() => setAudioError(null)}
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Engraved Sheet Music starting right at the top with Sleek Sticky Top Playback Bar */}
+                    <ScoreViewer
+                      workTitle={activeWork.title}
+                      composer={activeWork.composer}
+                      edition={activeEdition}
+                      musicXml={musicXml}
+                      loadingXml={loadingXml}
+                      zoom={scoreZoom}
+                      fullscreen={scoreFullscreen}
+                      onToggleFullscreen={() => setScoreFullscreen((v) => !v)}
+                      topBar={renderTopPlaybackBar(false)}
+                      playTime={playTime}
+                      isPlaying={isPlaying}
+                      measureTimings={previewPlan?.measureTimings}
+                      onSeekTime={(sec) => handleScrub(sec)}
+                    />
+                  </div>
+                </div>
               ) : (
                 <div className="surface-panel empty-state">
                   <p>Select a sheet from your vault or import a MusicXML / MIDI score.</p>
