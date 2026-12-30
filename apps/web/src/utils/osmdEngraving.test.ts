@@ -17,9 +17,10 @@ describe("concert OSMD engraving standards", () => {
       const rules = {} as EngravingRules;
       applyConcertEngravingRules(rules, variant);
 
-      // Minimum bar floor prevents whole-note bars from collapsing into skinny slivers
-      expect(rules.VoiceSpacingAddendVexflow).toBeGreaterThanOrEqual(4.0);
-      expect(rules.VoiceSpacingMultiplierVexflow).toBeGreaterThanOrEqual(0.84);
+      // Minimum bar floor prevents whole-note bars from collapsing into skinny slivers,
+      // and multiplier > 1.0 prevents VexFlow Formatter negative-slack compression on dense bars
+      expect(rules.VoiceSpacingAddendVexflow).toBeGreaterThanOrEqual(4.6);
+      expect(rules.VoiceSpacingMultiplierVexflow).toBeGreaterThanOrEqual(1.05);
 
       // Inter-system spacing must clearly exceed inner grand-staff spacing
       expect(rules.MinimumDistanceBetweenSystems).toBeGreaterThan(rules.StaffDistance + 2.0);

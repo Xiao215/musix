@@ -479,7 +479,7 @@ textarea:focus-visible {
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-subtle);
-  overflow: visible;
+  overflow: clip;
   display: flex;
   flex-direction: column;
 }
@@ -3008,17 +3008,18 @@ textarea:focus-visible {
 /* Sleek Unified Sticky Top Score Playback & Zoom Bar */
 .score-top-bar {
   position: sticky;
-  top: 58px;
+  top: 53px;
   z-index: 18;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 14px;
   padding: 10px 16px;
-  background: hsla(40, 30%, 99%, 0.94);
-  backdrop-filter: blur(10px);
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border-hairline);
-  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  border-radius: 0;
 }
 
 .score-sheet-frame.fullscreen .score-top-bar {

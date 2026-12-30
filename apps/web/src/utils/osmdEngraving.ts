@@ -60,8 +60,10 @@ export function applyConcertEngravingRules(
     rules.MinSkyBottomDistBetweenStaves = 2.4;
     rules.MinimumDistanceBetweenSystems = 9.0;
     rules.MinSkyBottomDistBetweenSystems = 5.2;
-    rules.VoiceSpacingMultiplierVexflow = 0.88;
-    rules.VoiceSpacingAddendVexflow = 4.6;
+    // Multiplier > 1.0 guarantees VexFlow Formatter justifyWidth > minTotalWidth so
+    // proportional slack is never negative (which otherwise jams quarter notes into beams).
+    rules.VoiceSpacingMultiplierVexflow = 1.08;
+    rules.VoiceSpacingAddendVexflow = 5.2;
     return;
   }
 
@@ -75,8 +77,8 @@ export function applyConcertEngravingRules(
     rules.MinSkyBottomDistBetweenStaves = 2.2;
     rules.MinimumDistanceBetweenSystems = 8.6;
     rules.MinSkyBottomDistBetweenSystems = 4.8;
-    rules.VoiceSpacingMultiplierVexflow = 0.86;
-    rules.VoiceSpacingAddendVexflow = 4.2;
+    rules.VoiceSpacingMultiplierVexflow = 1.06;
+    rules.VoiceSpacingAddendVexflow = 4.8;
     return;
   }
 
@@ -90,8 +92,8 @@ export function applyConcertEngravingRules(
     rules.MinSkyBottomDistBetweenStaves = 2.2;
     rules.MinimumDistanceBetweenSystems = 8.4;
     rules.MinSkyBottomDistBetweenSystems = 4.6;
-    rules.VoiceSpacingMultiplierVexflow = 0.86;
-    rules.VoiceSpacingAddendVexflow = 4.4;
+    rules.VoiceSpacingMultiplierVexflow = 1.06;
+    rules.VoiceSpacingAddendVexflow = 4.8;
     return;
   }
 
@@ -105,6 +107,6 @@ export function applyConcertEngravingRules(
   rules.MinSkyBottomDistBetweenStaves = 1.8;
   rules.MinimumDistanceBetweenSystems = 6.8;
   rules.MinSkyBottomDistBetweenSystems = 3.4;
-  rules.VoiceSpacingMultiplierVexflow = 0.78;
-  rules.VoiceSpacingAddendVexflow = 3.2;
+  rules.VoiceSpacingMultiplierVexflow = 0.95;
+  rules.VoiceSpacingAddendVexflow = 3.4;
 }
