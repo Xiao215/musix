@@ -12,7 +12,7 @@ _NOISE_PREFIX_RE = re.compile(
     r"^\s*(?:"
     r"(?:【[^】]{1,24}】|\[[^\]]{1,24}\])\s*"
     r"|(?:钢琴独奏|钢琴演奏|钢琴翻弹|钢琴版|钢琴|纯钢琴|Piano\s*Cover|Piano\s*Solo|Piano)\s*[｜|丨:：\-—/]\s*"
-    r"|(?:[^：:]{2,18}(?:探戈|名曲|钢琴曲|神曲|经典|插曲|主题曲))\s*[：:]\s*"
+    r"|(?:(?:世界上)?最[\u4e00-\u9fff]{1,12}|[^：:]{2,14}(?:名曲|钢琴曲|神曲|经典|插曲|主题曲))\s*[：:]\s*"
     r")+",
     re.IGNORECASE,
 )
@@ -20,7 +20,7 @@ _NOISE_PREFIX_RE = re.compile(
 _NOISE_SUFFIX_RE = re.compile(
     r"\s*(?:"
     r"【[^】]{1,32}】|\[[^\]]{1,32}\]"
-    r"|\((?:[^)]{0,48}(?:piano|cover|ver|version|live|hd|4k|谱|钢琴|完整|纯音乐|插曲|主题曲|原声)[^)]{0,48})\)"
+    r"|\((?:[^)]{0,48}(?:piano|cover|ver|version|live|hd|4k|ost|bgm|soundtrack|谱|钢琴|完整|纯音乐|插曲|主题曲|原声)[^)]{0,48})\)"
     r"|（(?:[^）]{0,60}(?:插曲|主题曲|片尾曲|片头曲|原声|钢琴|完整|纯音乐|附谱)[^）]{0,60})）"
     r"|[｜|丨]\s*(?:钢琴独奏|钢琴版|钢琴|纯钢琴|完整版|附谱|钢琴谱|Piano\s*Cover|Piano\s*Solo)\b.*"
     r")\s*$",
@@ -40,7 +40,7 @@ class NormalizedSheetMetadata:
 
     @property
     def credit_line(self) -> str:
-        """Format standard sheet-music credit string (e.g. 'Ryuichi Sakamoto · arr. BiBiPiano')."""
+        """Format standard sheet-music credit string (e.g. 'Composer · arr. Arranger')."""
         comp = self.composer.strip()
         arr = self.arranger.strip()
         if comp and arr and comp.lower() != arr.lower() and arr.lower() not in comp.lower():
@@ -67,14 +67,14 @@ def heuristic_clean_sheet_metadata(raw_title: str, channel: str = "") -> Normali
         cleaned = cleaned[1:-1].strip()
 
     composer = ""
-    # Handle "Piece - Composer" (e.g. "Summer - 久石让")
+    # Handle "Piece - Composer" pattern
     dash_parts = re.split(r"\s+[-—–]\s+", cleaned, maxsplit=1)
     if len(dash_parts) == 2 and dash_parts[0].strip() and dash_parts[1].strip():
         cleaned = dash_parts[0].strip()
         composer = dash_parts[1].strip()
 
-    # If title has English name followed by a Chinese translation (e.g. "Merry Christmas Mr. Lawrence 圣诞快乐，劳伦斯先生"),
-    # keep the primary international title cleanly for the engraved header.
+    # If title has a Latin-script title followed by a duplicate CJK translation,
+    # keep the primary title cleanly for the engraved header.
     m_bi = _BILINGUAL_SPLIT_RE.match(cleaned)
     if m_bi:
         cleaned = m_bi.group(1).strip()
@@ -129,10 +129,12 @@ async def normalize_sheet_metadata_with_ai(
         f"Uploader/Channel: {channel}\n"
         f"Platform: {platform}\n\n"
         "Rules:\n"
-        "1. `title`: The official piece title ONLY (no '钢琴｜', 'Piano Cover', '4K', or duplicate bilingual translation).\n"
-        "   Keep the canonical language of the work (e.g. 'Merry Christmas, Mr. Lawrence', '诀别书', 'Nocturne in Bb Minor, Op. 9 No. 1').\n"
-        "2. `composer`: The original composer of the music (e.g. 'Ryuichi Sakamoto', '邓垚', 'Frédéric Chopin'). Empty string only if truly unknown.\n"
-        "3. `arranger`: The piano arranger / channel name if it is a cover/arrangement distinct from the composer (e.g. 'BiBiPiano'), else empty string.\n"
+        "1. `title`: The official piece title ONLY — strip instrument/format prefixes, clickbait lead-ins, "
+        "resolution tags, soundtrack parentheticals, and duplicate bilingual translations. "
+        "Preserve the canonical language and punctuation of the original work.\n"
+        "2. `composer`: The original composer of the music, or empty string if truly unknown.\n"
+        "3. `arranger`: The piano arranger or uploader/channel name if it is a cover or arrangement "
+        "distinct from the original composer, else empty string.\n"
         "Return ONLY valid JSON: {\"title\": \"...\", \"composer\": \"...\", \"arranger\": \"...\"}"
     )
 

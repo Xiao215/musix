@@ -80,10 +80,10 @@ def _deterministic_tags_for_work(work: dict[str, Any], existing_names: list[str]
         add("Classical")
     elif any(k in hay for k in ("joplin", "ragtime", "jazz")):
         add("Ragtime")
-    elif any(k in hay for k in ("ghibli", "anime", "acg", "starlight", "hisaishi", "pop")):
+    elif any(k in hay for k in ("ghibli", "anime", "acg", "soundtrack", "film", "ost", "pop")):
         add("Anime & Film")
 
-    # Form / Character
+    # Standard musical forms
     for kw, tag in (
         ("nocturne", "Nocturne"),
         ("waltz", "Waltz"),
@@ -96,11 +96,12 @@ def _deterministic_tags_for_work(work: dict[str, Any], existing_names: list[str]
         ("gymnopedie", "Gymnopédie"),
         ("gnossienne", "Gnossienne"),
         ("canon", "Baroque"),
-        ("clair de lune", "Late Night"),
-        ("moonlight", "Late Night"),
-        ("fur elise", "Classic Favorite"),
-        ("campanella", "Virtuoso"),
-        ("liebestraum", "Lyrical"),
+        ("tango", "Tango"),
+        ("impromptu", "Impromptu"),
+        ("fantasia", "Fantasia"),
+        ("rhapsody", "Rhapsody"),
+        ("barcarolle", "Barcarolle"),
+        ("intermezzo", "Intermezzo"),
     ):
         if kw in hay:
             add(tag)
@@ -145,8 +146,8 @@ async def suggest_tags_for_works(
         needs_key = preset in ("gemini", "anthropic", "openai", "openrouter")
         if base_url and model and (not needs_key or api_key):
             system_prompt = (
-                "You organize a pianist's sheet music library with a flat, concise tag vocabulary "
-                "(inspired by selfmp3). Reuse the user's existing tags whenever they fit, and add "
+                "You organize a pianist's sheet music library with a flat, concise tag vocabulary. "
+                "Reuse the user's existing tags whenever they fit, and add "
                 "new short tags (1-2 words, <=24 chars) only when helpful. Use what you know about "
                 "each composer and piece: musical era (Romantic, Impressionist, Baroque, Classical), "
                 "genre/scene (Anime, Film, Jazz, Ragtime), form (Nocturne, Waltz, Prelude, Sonata, "
