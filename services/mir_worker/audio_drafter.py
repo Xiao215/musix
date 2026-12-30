@@ -1930,7 +1930,9 @@ def _plan_lh_clefs(
 
             sustained_high_phrase = run_len >= 3 and run_max >= 70
             sustained_extreme = extreme_run >= 2
-            single_unreadable = lo_p >= 69 and hi_p >= 74  # >= A4..D5 (5+ ledger lines above bass clef)
+            single_unreadable = (lo_p >= 69 and hi_p >= 74) or (
+                lo_p >= 60 and hi_p >= 76
+            )  # 5+ ledger lines above bass clef (>= A4..D5, or >= C4..E5)
 
             if (bars_since_switch >= 2 or single_unreadable) and (
                 sustained_high_phrase or sustained_extreme or single_unreadable
