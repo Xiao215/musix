@@ -9,9 +9,9 @@ import {
   FileMusic,
   Keyboard,
   Loader2,
+  LogIn,
+  LogOut,
   Mic,
-  Music,
-  Plus,
   RefreshCw,
   Settings,
   Sparkles,
@@ -48,9 +48,11 @@ import {
   getEditionMusicXmlDownloadUrl,
   getEditionReferenceAudioUrl,
   importCatalogEntry,
+  logoutAuth,
   patchPracticeSessionCoach,
   runDemoPracticeTake,
   saveSettings,
+  syncGoogleDrive,
   uploadSheetFile,
   type AuthStatus,
   type StorageInfo,
@@ -84,6 +86,11 @@ export function App() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [storageInfo, setStorageInfo] = useState<StorageInfo | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [syncingDriveTop, setSyncingDriveTop] = useState(false);
+  const [driveSyncNotice, setDriveSyncNotice] = useState<string | null>(null);
+  const [openGoogleSetupNonce, setOpenGoogleSetupNonce] = useState(0);
+  const accountMenuRef = useRef<HTMLDivElement | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>("general");
   const [uploadOpen, setUploadOpen] = useState(false);
@@ -1139,6 +1146,61 @@ export function App() {
     />
   );
 
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (accountMenuRef.current && !accountMenuRef.current.contains(e.target as Node)) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setAccountMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDocDown);
+    window.addEventListener("keydown", onEsc);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      window.removeEventListener("keydown", onEsc);
+    };
+  }, [accountMenuOpen]);
+
+  const handleTopbarDriveSync = useCallback(async () => {
+    if (syncingDriveTop) return;
+    setSyncingDriveTop(true);
+    setDriveSyncNotice(null);
+    try {
+      const res = await syncGoogleDrive();
+      const parts: string[] = [];
+      if (res.pushed > 0) parts.push(`${res.pushed} uploaded`);
+      if (res.updated > 0) parts.push(`${res.updated} updated`);
+      if (res.pulled > 0) parts.push(`${res.pulled} pulled`);
+      setDriveSyncNotice(
+        parts.length > 0
+          ? `Synced (${parts.join(", ")})`
+          : `Up to date (${res.totalRemote} ${res.totalRemote === 1 ? "sheet" : "sheets"})`
+      );
+      const fresh = await fetchAuthMe().catch(() => null);
+      if (fresh) setAuthStatus(fresh);
+      await loadInitialData();
+    } catch (err) {
+      setDriveSyncNotice(err instanceof Error ? err.message : "Sync failed");
+    } finally {
+      setSyncingDriveTop(false);
+    }
+  }, [syncingDriveTop, loadInitialData]);
+
+  const handleTopbarLogout = useCallback(async () => {
+    setAccountMenuOpen(false);
+    try {
+      await logoutAuth();
+      const fresh = await fetchAuthMe().catch(() => null);
+      setAuthStatus(fresh);
+      await loadInitialData();
+    } catch {
+      // ignore
+    }
+  }, [loadInitialData]);
+
   return (
     <div className="app-shell">
       {/* Persistent HTMLAudioElement for Practice Take playback and offline backend WAV fallback */}
@@ -1258,51 +1320,133 @@ export function App() {
             type="button"
             className="brand brand-btn"
             onClick={() => setView("library")}
-            title="Return to My Sheets Vault"
+            title="Return to Sheets"
           >
-            <span className="brand-mark" aria-hidden="true">
-              <Music size={15} strokeWidth={2.1} />
-            </span>
             <h1 className="brand-title">Musix</h1>
           </button>
 
-          <nav className="nav-segmented" aria-label="Primary views">
+          <nav className="nav-tabs" aria-label="Primary views">
             <button
               type="button"
-              className={`nav-seg-btn ${view !== "import" ? "active" : ""}`}
+              className={`nav-tab-btn ${view !== "import" ? "active" : ""}`}
               aria-current={view !== "import" ? "page" : undefined}
               onClick={() => setView("library")}
             >
-              <BookOpen size={14} />
               Sheets
             </button>
             <button
               type="button"
-              className={`nav-seg-btn ${view === "import" ? "active" : ""}`}
+              className={`nav-tab-btn ${view === "import" ? "active" : ""}`}
               aria-current={view === "import" ? "page" : undefined}
               onClick={() => setView("import")}
             >
-              <Plus size={14} />
               Import
             </button>
           </nav>
         </div>
 
         <div className="topbar-right">
+          {authStatus?.user ? (
+            <div className="account-menu-wrap" ref={accountMenuRef}>
+              <button
+                type="button"
+                className="account-trigger"
+                onClick={() => setAccountMenuOpen((v) => !v)}
+                aria-expanded={accountMenuOpen}
+                aria-haspopup="menu"
+                title={`${authStatus.user.name} · Google Drive connected`}
+              >
+                {authStatus.user.avatarUrl ? (
+                  <img
+                    src={authStatus.user.avatarUrl}
+                    alt={authStatus.user.name}
+                    className="account-avatar-sm"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <span className="account-avatar-fallback">
+                    {authStatus.user.name.slice(0, 1).toUpperCase()}
+                  </span>
+                )}
+                <span
+                  className={`account-sync-dot ${syncingDriveTop ? "syncing" : ""}`}
+                  aria-hidden="true"
+                />
+              </button>
+
+              {accountMenuOpen && (
+                <div className="account-popover" role="menu">
+                  <div className="account-popover-head">
+                    <div className="account-popover-name">{authStatus.user.name}</div>
+                    <div className="account-popover-email">{authStatus.user.email}</div>
+                    <div className="account-popover-meta">
+                      {driveSyncNotice
+                        ? driveSyncNotice
+                        : authStatus.user.lastDriveSyncAt
+                          ? `Drive synced ${new Date(authStatus.user.lastDriveSyncAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+                          : "Google Drive connected"}
+                    </div>
+                  </div>
+                  <div className="account-popover-actions">
+                    <button
+                      type="button"
+                      className="account-menu-item"
+                      role="menuitem"
+                      disabled={syncingDriveTop}
+                      onClick={() => void handleTopbarDriveSync()}
+                    >
+                      {syncingDriveTop ? (
+                        <Loader2 size={13.5} className="spin" />
+                      ) : (
+                        <RefreshCw size={13.5} />
+                      )}
+                      Sync with Google Drive
+                    </button>
+                    <button
+                      type="button"
+                      className="account-menu-item"
+                      role="menuitem"
+                      onClick={() => void handleTopbarLogout()}
+                    >
+                      <LogOut size={13.5} />
+                      Sign out
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm topbar-signin-btn"
+              onClick={() => {
+                if (authStatus?.googleOAuthConfigured) {
+                  window.location.href = "/api/auth/google/login";
+                } else {
+                  setView("library");
+                  setOpenGoogleSetupNonce((n) => n + 1);
+                }
+              }}
+            >
+              <LogIn size={13.5} />
+              Sign in
+            </button>
+          )}
+
           <button
             type="button"
-            className={`btn btn-icon ai-star-btn ${aiPanelOpen ? "active" : ""}`}
+            className={`btn btn-ghost btn-icon ai-star-btn ${aiPanelOpen ? "active" : ""}`}
             aria-label="Ask AI Assistant"
             aria-pressed={aiPanelOpen}
             onClick={() => setAiPanelOpen((v) => !v)}
             title="Ask AI (Cmd+I / Ctrl+I)"
           >
-            <Sparkles size={16} />
+            <Sparkles size={15.5} />
           </button>
 
           <button
             type="button"
-            className="btn btn-icon"
+            className="btn btn-ghost btn-icon"
             onClick={() => {
               setSettingsInitialTab("general");
               setSettingsOpen(true);
@@ -1310,7 +1454,7 @@ export function App() {
             aria-label="Open Studio Settings"
             title="Settings & Shortcuts"
           >
-            <Settings size={16} />
+            <Settings size={15.5} />
           </button>
         </div>
       </header>
@@ -1367,6 +1511,7 @@ export function App() {
               selectedTagIds={selectedTagIds}
               activeEditionId={activeEdition?.id ?? ""}
               authStatus={authStatus}
+              openGoogleSetupNonce={openGoogleSetupNonce}
               externalTabSeed={sheetTabSeed}
               onOpenUpload={() => setUploadOpen(true)}
               onNavigateMode={(nextMode) => setView(nextMode === "import" ? "import" : "library")}

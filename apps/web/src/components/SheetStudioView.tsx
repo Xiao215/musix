@@ -2,16 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
-  Cloud,
   Copy,
   ExternalLink,
   FileUp,
   Link2,
   Loader2,
   LogIn,
-  LogOut,
   Plus,
-  RefreshCw,
   Search,
   Trash2,
   X,
@@ -22,12 +19,10 @@ import {
   draftSheetFromVideoStream,
   importCatalogEntry,
   importScoreFromUrl,
-  logoutAuth,
   LowPianoConfidenceError,
   omrImportSheet,
   saveGoogleOAuthConfig,
   searchOpenCatalog,
-  syncGoogleDrive,
   uploadSheetFile,
   type AuthStatus,
   type LiveExtractionNote,
@@ -47,6 +42,7 @@ interface SheetStudioViewProps {
   selectedTagIds: string[];
   activeEditionId: string;
   authStatus?: AuthStatus | null;
+  openGoogleSetupNonce?: number;
   externalTabSeed?: { nonce: number; tab: "library" | "import"; importTab?: ImportTab } | null;
   onOpenUpload: () => void;
   onNavigateMode: (mode: "library" | "import") => void;
@@ -71,10 +67,10 @@ export function SheetStudioView({
   allTags,
   selectedTagIds,
   authStatus,
+  openGoogleSetupNonce = 0,
   onNavigateMode,
   onToggleTagFilter,
   onClearTagFilter,
-  onAuthChanged,
   onOpenSheet,
   onDeleteWork,
   onRefreshWorks,
@@ -86,7 +82,12 @@ export function SheetStudioView({
   const [savingGoogleCfg, setSavingGoogleCfg] = useState(false);
   const [copiedRedirect, setCopiedRedirect] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
-  const [syncingDrive, setSyncingDrive] = useState(false);
+
+  useEffect(() => {
+    if (openGoogleSetupNonce > 0) {
+      setShowGoogleSetup(true);
+    }
+  }, [openGoogleSetupNonce]);
 
   useEffect(() => {
     if (authStatus?.googleClientId && !googleClientIdInput) {
@@ -99,16 +100,19 @@ export function SheetStudioView({
     const connected = params.get("auth_connected");
     const authErr = params.get("auth_error");
     if (connected === "1") {
-      setAuthNotice("Signed in with Google. Syncing your library with Google Drive...");
+      setAuthNotice("Signed in with Google. Syncing your sheets with Google Drive.");
       params.delete("auth_connected");
       const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}`;
       window.history.replaceState({}, "", nextUrl);
+      const timer = window.setTimeout(() => setAuthNotice(null), 4500);
+      return () => window.clearTimeout(timer);
     } else if (authErr) {
-      setAuthNotice(`Google sign-in canceled or failed (${authErr}).`);
+      setAuthNotice(`Google sign-in did not complete (${authErr}).`);
       params.delete("auth_error");
       const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}`;
       window.history.replaceState({}, "", nextUrl);
     }
+    return undefined;
   }, []);
 
   // Unified Import state
@@ -422,14 +426,6 @@ export function SheetStudioView({
     }
   };
 
-  const handleGoogleSignIn = () => {
-    if (authStatus?.googleOAuthConfigured) {
-      window.location.href = "/api/auth/google/login";
-      return;
-    }
-    setShowGoogleSetup((v) => !v);
-  };
-
   const handleSaveGoogleConfigAndSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     const cid = googleClientIdInput.trim();
@@ -451,39 +447,6 @@ export function SheetStudioView({
       setAuthNotice(err instanceof Error ? err.message : "Could not save Google credentials.");
     } finally {
       setSavingGoogleCfg(false);
-    }
-  };
-
-  const handleLogout = async () => {
-    try {
-      await logoutAuth();
-      setAuthNotice("Signed out.");
-      await onAuthChanged?.();
-    } catch {
-      // ignore
-    }
-  };
-
-  const handleSyncDrive = async () => {
-    setSyncingDrive(true);
-    setAuthNotice(null);
-    try {
-      const res = await syncGoogleDrive();
-      const parts: string[] = [];
-      if (res.pushed > 0) parts.push(`${res.pushed} uploaded`);
-      if (res.updated > 0) parts.push(`${res.updated} updated`);
-      if (res.pulled > 0) parts.push(`${res.pulled} pulled`);
-      setAuthNotice(
-        parts.length > 0
-          ? `Google Drive synced (${parts.join(", ")}).`
-          : `Google Drive is up to date (${res.totalRemote} sheet${res.totalRemote === 1 ? "" : "s"} in "${res.folderName}").`
-      );
-      await onAuthChanged?.();
-      await onRefreshWorks();
-    } catch (err) {
-      setAuthNotice(err instanceof Error ? err.message : "Google Drive sync failed.");
-    } finally {
-      setSyncingDrive(false);
     }
   };
 
@@ -658,8 +621,8 @@ export function SheetStudioView({
             />
           </div>
           {!catalogLoading && (
-            <span className="mono" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-              {catalogItems.length}
+            <span className="library-count">
+              {catalogItems.length} {catalogItems.length === 1 ? "piece" : "pieces"}
             </span>
           )}
         </div>
@@ -726,8 +689,9 @@ export function SheetStudioView({
                     )}
                   </div>
                   <div className="catalog-card-composer">{item.composer}</div>
-                  <div className="catalog-card-meta mono">
-                    {item.keySignature} · {item.timeSignature}
+                  <div className="catalog-card-meta">
+                    <span>{item.keySignature}</span>
+                    <span>{item.timeSignature}</span>
                   </div>
                 </article>
               );
@@ -760,75 +724,7 @@ export function SheetStudioView({
   // MODE A: MY SHEETS LIBRARY HOME
   // ------------------------------------------------------------------
   return (
-    <main className="page-container">
-      {/* Unified Google Account & Google Drive Sync Bar */}
-      <div className="vault-status-bar">
-        <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0, flex: "1 1 280px" }}>
-          {user?.avatarUrl ? (
-            <img
-              src={user.avatarUrl}
-              alt={user.name}
-              className="user-avatar-img"
-              referrerPolicy="no-referrer"
-            />
-          ) : (
-            <span className={`vault-icon-badge ${user ? "connected" : ""}`} aria-hidden="true">
-              <Cloud size={15} />
-            </span>
-          )}
-          <div style={{ minWidth: 0 }}>
-            <div
-              style={{
-                fontSize: 13,
-                fontWeight: 600,
-                display: "flex",
-                alignItems: "center",
-                gap: 7,
-                flexWrap: "wrap",
-              }}
-            >
-              <span>{user ? `${user.name} (${user.email})` : "Google Drive Sheet Sync"}</span>
-              <span className={`badge ${user ? "badge-good" : ""}`}>
-                {user ? "Google Drive Connected" : "Local Offline"}
-              </span>
-            </div>
-            <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
-              {user
-                ? user.lastDriveSyncAt
-                  ? `Synced to Google Drive ("Musix Sheets") · last synced ${new Date(user.lastDriveSyncAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
-                  : 'Connected to Google Drive ("Musix Sheets") — sheets sync automatically.'
-                : "Sign in with Google to back up and sync sheets to your Google Drive."}
-            </div>
-          </div>
-        </div>
-
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          {user ? (
-            <>
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={syncingDrive}
-                onClick={() => void handleSyncDrive()}
-                title="Push local changes and pull sheets from Google Drive"
-              >
-                {syncingDrive ? <Loader2 size={12.5} className="spin" /> : <RefreshCw size={12.5} />}
-                Sync Now
-              </button>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => void handleLogout()}>
-                <LogOut size={13} />
-                Sign out
-              </button>
-            </>
-          ) : (
-            <button type="button" className="btn btn-primary btn-sm" onClick={handleGoogleSignIn}>
-              <LogIn size={13} />
-              Sign in with Google
-            </button>
-          )}
-        </div>
-      </div>
-
+    <main className="page-container library-page">
       {authNotice && (
         <div className="alert-banner info">
           <span>{authNotice}</span>
@@ -848,7 +744,7 @@ export function SheetStudioView({
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ fontWeight: 600, fontSize: 13.5 }}>
-                One-time Google OAuth Setup
+                Connect Google Drive Sync
               </div>
               <p style={{ margin: "4px 0 10px", fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
                 Create a Web OAuth Client in{" "}
@@ -856,7 +752,7 @@ export function SheetStudioView({
                   href="https://console.cloud.google.com/apis/credentials"
                   target="_blank"
                   rel="noreferrer"
-                  style={{ color: "var(--accent)", textDecoration: "underline", display: "inline-flex", alignItems: "center", gap: 3 }}
+                  style={{ color: "var(--accent-ink)", textDecoration: "underline", display: "inline-flex", alignItems: "center", gap: 3 }}
                 >
                   Google Cloud Console
                   <ExternalLink size={11} />
@@ -905,11 +801,11 @@ export function SheetStudioView({
               </div>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
                 <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                  Saved locally (0600 permissions) — or set <code>MUSIX_GOOGLE_CLIENT_ID</code> / <code>MUSIX_GOOGLE_CLIENT_SECRET</code> in <code>.env</code>.
+                  Saved locally (0600 permissions) or configured via <code>.env</code>.
                 </span>
                 <button type="submit" className="btn btn-primary btn-sm" disabled={savingGoogleCfg}>
                   {savingGoogleCfg ? <Loader2 size={12.5} className="spin" /> : <LogIn size={12.5} />}
-                  Save &amp; Sign in with Google
+                  Save &amp; Sign in
                 </button>
               </div>
             </div>
@@ -926,32 +822,17 @@ export function SheetStudioView({
       )}
 
       {works.length > 0 && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", justifyContent: "space-between" }}>
-            <div style={{ position: "relative", flex: "1 1 240px", maxWidth: 360 }}>
-              <Search
-                size={14}
-                style={{
-                  position: "absolute",
-                  left: 10,
-                  top: "50%",
-                  transform: "translateY(-50%)",
-                  color: "var(--ink-muted)",
-                }}
-              />
-              <input
-                type="search"
-                className="input"
-                style={{ paddingLeft: 32 }}
-                placeholder="Search..."
-                value={vaultQuery}
-                onChange={(e) => setVaultQuery(e.target.value)}
-                aria-label="Search sheets"
-              />
-            </div>
-            <span className="mono" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-              {filteredVaultWorks.length} of {works.length}
-            </span>
+        <div className="library-toolbar">
+          <div className="library-search-wrap">
+            <Search size={14} className="library-search-icon" aria-hidden="true" />
+            <input
+              type="search"
+              className="input library-search-input"
+              placeholder="Search pieces, composers, or tags..."
+              value={vaultQuery}
+              onChange={(e) => setVaultQuery(e.target.value)}
+              aria-label="Search sheets"
+            />
           </div>
 
           {allTags.length > 0 && (
@@ -983,6 +864,12 @@ export function SheetStudioView({
               })}
             </div>
           )}
+
+          <span className="library-count">
+            {filteredVaultWorks.length === works.length
+              ? `${works.length} ${works.length === 1 ? "sheet" : "sheets"}`
+              : `${filteredVaultWorks.length} of ${works.length}`}
+          </span>
         </div>
       )}
 
@@ -1039,39 +926,36 @@ export function SheetStudioView({
                   }
                 }}
               >
-                <button
-                  type="button"
-                  className="sheet-card-delete"
-                  aria-label={`Delete ${w.title}`}
-                  title="Delete sheet"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onDeleteWork(w.id, w.title);
-                  }}
-                >
-                  <Trash2 size={13.5} />
-                </button>
+                <div className="sheet-folio-frame">
+                  <button
+                    type="button"
+                    className="sheet-card-delete"
+                    aria-label={`Delete ${w.title}`}
+                    title="Delete sheet"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDeleteWork(w.id, w.title);
+                    }}
+                  >
+                    <Trash2 size={13} />
+                  </button>
 
-                <SheetThumbnail
-                  editionId={primaryEd.id}
-                  title={w.title}
-                  composer={w.composer}
-                />
+                  <SheetThumbnail
+                    editionId={primaryEd.id}
+                    title={w.title}
+                    composer={w.composer}
+                  />
+                </div>
 
                 <div className="sheet-card-footer">
                   <div className="sheet-card-title">{w.title}</div>
                   <div className="sheet-card-composer">{w.composer}</div>
-                  <div className="sheet-card-meta mono">
+                  <div className="sheet-card-meta">
                     <span>{primaryEd.keySignature}</span>
-                    <span>·</span>
                     <span>{primaryEd.timeSignature}</span>
-                    <span>·</span>
                     <span>{primaryEd.measureCount} bars</span>
                     {w.editions.length > 1 && (
-                      <>
-                        <span>·</span>
-                        <span>{w.editions.length} editions</span>
-                      </>
+                      <span>{w.editions.length} editions</span>
                     )}
                   </div>
                   {shownTags.length > 0 && (
@@ -1092,7 +976,7 @@ export function SheetStudioView({
                         </button>
                       ))}
                       {overflowTags > 0 && (
-                        <span className="tag-overflow-count mono">+{overflowTags}</span>
+                        <span className="tag-overflow-count">+{overflowTags}</span>
                       )}
                     </div>
                   )}
