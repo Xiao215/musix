@@ -13,6 +13,7 @@ _NOISE_PREFIX_RE = re.compile(
     r"(?:【[^】]{1,24}】|\[[^\]]{1,24}\])\s*"
     r"|(?:钢琴独奏|钢琴演奏|钢琴翻弹|钢琴版|钢琴|纯钢琴|Piano\s*Cover|Piano\s*Solo|Piano)\s*[｜|丨:：\-—/]\s*"
     r"|(?:(?:世界上)?最[\u4e00-\u9fff]{1,12}|[^：:]{2,14}(?:名曲|钢琴曲|神曲|经典|插曲|主题曲))\s*[：:]\s*"
+    r"|(?:[A-Za-z0-9\s]{2,24}\s+OST)\s*[:：]\s*"
     r")+",
     re.IGNORECASE,
 )
@@ -20,12 +21,22 @@ _NOISE_PREFIX_RE = re.compile(
 _NOISE_SUFFIX_RE = re.compile(
     r"\s*(?:"
     r"【[^】]{1,32}】|\[[^\]]{1,32}\]"
-    r"|\((?:[^)]{0,48}(?:piano|cover|ver|version|live|hd|4k|ost|bgm|soundtrack|谱|钢琴|完整|纯音乐|插曲|主题曲|原声)[^)]{0,48})\)"
+    r"|\((?:[^)]{0,64}(?:piano|cover|ver|version|live|hd|4k|ost|bgm|soundtrack|sheet|谱|钢琴|完整|纯音乐|插曲|主题曲|原声)[^)]{0,64})\)"
     r"|（(?:[^）]{0,60}(?:插曲|主题曲|片尾曲|片头曲|原声|钢琴|完整|纯音乐|附谱)[^）]{0,60})）"
-    r"|[｜|丨]\s*(?:钢琴独奏|钢琴版|钢琴|纯钢琴|完整版|附谱|钢琴谱|Piano\s*Cover|Piano\s*Solo)\b.*"
+    r"|[｜|丨]\s*[^｜|丨]{0,60}(?:钢琴独奏|钢琴版|钢琴|纯钢琴|完整版|附谱|钢琴谱|piano|cover|sheet|sheets|tutorial|synthesia)\b.*"
     r")\s*$",
     re.IGNORECASE,
 )
+
+_CLASSICAL_WORK_RE = re.compile(
+    r"\b(?:Nocturne|Sonata|Prelude|Waltz|Etude|Ballade|Concerto|Symphony|Impromptu|Mazurka|Polonaise|Intermezzo|Arabesque|Fugue|Op\.|BWV|Hob\.|K\.)\b",
+    re.IGNORECASE,
+)
+_CONTEXT_SUFFIX_RE = re.compile(
+    r"\b(?:OST|BGM|Soundtrack|Variations?|Version|Ver\.|Cover|Theme|Arrangement|Medley)\b",
+    re.IGNORECASE,
+)
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 _BILINGUAL_SPLIT_RE = re.compile(
     r"^([A-Za-z0-9][A-Za-z0-9\s,.'’\-:&!?()]{4,})\s+([\u4e00-\u9fff][\u4e00-\u9fff\s，。、《》·\-!?()]{1,})$"
@@ -52,26 +63,57 @@ class NormalizedSheetMetadata:
         return "Transcribed by Musix"
 
 
-def heuristic_clean_sheet_metadata(raw_title: str, channel: str = "") -> NormalizedSheetMetadata:
+def heuristic_clean_sheet_metadata(
+    raw_title: str, channel: str = "", platform: str = ""
+) -> NormalizedSheetMetadata:
     """Deterministically strip video-platform clutter from titles and format music-sheet credits."""
     cleaned = (raw_title or "").strip()
     cleaned = _NOISE_PREFIX_RE.sub("", cleaned).strip()
-    for _ in range(3):
+    for _ in range(4):
         next_c = _NOISE_SUFFIX_RE.sub("", cleaned).strip()
         if next_c == cleaned:
             break
         cleaned = next_c
 
-    # Strip surrounding Chinese book-title marks 《...》 if the entire title is wrapped
+    # Strip surrounding Chinese book-title marks 《...》 or matching quotes '...' / "..."
     if cleaned.startswith("《") and cleaned.endswith("》") and cleaned.count("《") == 1:
         cleaned = cleaned[1:-1].strip()
+    m_lead_quote = re.match(r"^['\"‘“]([^'\"’”]{2,80})['\"’”](?:\s+.*)?$", cleaned)
+    if m_lead_quote and (
+        len(m_lead_quote.group(1)) == len(cleaned) - 2
+        or _CONTEXT_SUFFIX_RE.search(cleaned[m_lead_quote.end(1) :])
+    ):
+        cleaned = m_lead_quote.group(1).strip()
 
     composer = ""
-    # Handle "Piece - Composer" pattern
+    # Handle "Artist - Song" (standard YouTube pop/cover convention) vs "Piece - Composer"
     dash_parts = re.split(r"\s+[-—–]\s+", cleaned, maxsplit=1)
     if len(dash_parts) == 2 and dash_parts[0].strip() and dash_parts[1].strip():
-        cleaned = dash_parts[0].strip()
-        composer = dash_parts[1].strip()
+        left_p, right_p = dash_parts[0].strip(), dash_parts[1].strip()
+        if _CONTEXT_SUFFIX_RE.search(right_p):
+            # e.g. "Title - Game OST" or "Title - Variations" -> keep title, drop context noise
+            cleaned = left_p
+        elif _CLASSICAL_WORK_RE.search(left_p) or (
+            _CJK_RE.search(right_p) and not _CJK_RE.search(left_p)
+        ):
+            # e.g. "Summer - 久石让" or "Nocturne Op. 9 No. 1 - Chopin"
+            cleaned = left_p
+            composer = right_p
+        elif platform == "youtube" or (
+            len(left_p.split()) <= 2 and not _CJK_RE.search(left_p) and not _CJK_RE.search(right_p)
+        ):
+            # e.g. "Artist - Song Title"
+            composer = left_p
+            cleaned = right_p
+        else:
+            cleaned = left_p
+            composer = right_p
+
+    # If a remaining pipe separates a primary title from an alternate title, keep the first clean segment
+    if "|" in cleaned:
+        pipe_left = cleaned.split("|", 1)[0].strip()
+        if len(pipe_left) >= 3:
+            cleaned = pipe_left
 
     # If title has a Latin-script title followed by a duplicate CJK translation,
     # keep the primary title cleanly for the engraved header.
@@ -109,7 +151,7 @@ async def normalize_sheet_metadata_with_ai(
     platform: str = "video",
 ) -> NormalizedSheetMetadata:
     """Use the user's configured AI model (with fast heuristic fallback) to produce engraved sheet metadata."""
-    fallback = heuristic_clean_sheet_metadata(raw_title, channel)
+    fallback = heuristic_clean_sheet_metadata(raw_title, channel, platform=platform)
     settings = load_settings_raw()
     ai_cfg = settings.get("ai") if isinstance(settings, dict) else None
     if not isinstance(ai_cfg, dict):

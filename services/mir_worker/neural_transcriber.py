@@ -149,11 +149,17 @@ def _transcribe_model_with_progress(
     x: Any,
     duration_sec: float,
     on_chunk: Callable[[dict[str, Any]], None] | None,
+    sync_mps: bool = False,
 ) -> list[Any]:
-    """Run TransKun chunk-by-chunk with exact merge parity while emitting live per-chunk note updates."""
-    if on_chunk is None:
+    """Run TransKun chunk-by-chunk with exact merge parity while emitting live per-chunk note updates.
+
+    On Apple Silicon MPS (`sync_mps=True`), synchronizing after each chunk keeps every Metal command
+    buffer short and prevents macOS `kIOGPUCommandBufferCallbackErrorImpactingInteractivity` timeouts.
+    """
+    if on_chunk is None and not sync_mps:
         return list(model.transcribe(x, discardSecondHalf=False) or [])
 
+    import torch
     import torch.nn.functional as F
 
     mod = inspect.getmodule(type(model))
@@ -200,6 +206,8 @@ def _transcribe_model_with_progress(
             onsetBound=None,
             lastFrameIdx=last_frame_idx,
         )
+        if sync_mps and hasattr(torch, "mps") and hasattr(torch.mps, "synchronize"):
+            torch.mps.synchronize()
         cur_events = cur_events_batch[0]
 
         start_pos = [max(k - int(step_size / hop_size), 0) for k in last_p]
@@ -235,22 +243,23 @@ def _transcribe_model_with_progress(
                     )
 
         emitted_count += len(chunk_live_notes)
-        latest_note_t = max((float(n[0]) for n in chunk_live_notes), default=0.0)
-        win_end = min(duration_sec, max(latest_note_t, begin_time + seg_in_sec))
-        try:
-            on_chunk(
-                {
-                    "chunkIndex": chunk_idx + 1,
-                    "totalChunks": total_chunks,
-                    "progress": round(min(0.99, (chunk_idx + 1) / total_chunks), 4),
-                    "windowEndSec": round(win_end, 2),
-                    "durationSec": round(duration_sec, 2),
-                    "totalNotesSoFar": emitted_count,
-                    "notes": chunk_live_notes,
-                }
-            )
-        except Exception:
-            pass
+        if on_chunk is not None:
+            latest_note_t = max((float(n[0]) for n in chunk_live_notes), default=0.0)
+            win_end = min(duration_sec, max(latest_note_t, begin_time + seg_in_sec))
+            try:
+                on_chunk(
+                    {
+                        "chunkIndex": chunk_idx + 1,
+                        "totalChunks": total_chunks,
+                        "progress": round(min(0.99, (chunk_idx + 1) / total_chunks), 4),
+                        "windowEndSec": round(win_end, 2),
+                        "durationSec": round(duration_sec, 2),
+                        "totalNotesSoFar": emitted_count,
+                        "notes": chunk_live_notes,
+                    }
+                )
+            except Exception:
+                pass
 
     for ev_list in events_by_type.values():
         if len(ev_list) > 0:
@@ -294,10 +303,31 @@ def transcribe_audio_neural(
     if arr.ndim == 1:
         arr = arr[:, None]
 
+    active_device = device
     with _MODEL_LOCK, torch.no_grad(), warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        x = torch.from_numpy(arr).to(device)
-        raw_events = _transcribe_model_with_progress(model, x, duration_sec, on_chunk)
+        try:
+            x = torch.from_numpy(arr).to(device)
+            raw_events = _transcribe_model_with_progress(
+                model, x, duration_sec, on_chunk, sync_mps=(device == "mps")
+            )
+            if device == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+                torch.mps.empty_cache()
+        except Exception:
+            if device != "mps":
+                raise
+            # Graceful CPU fallback if macOS Metal watchdog interrupts an MPS command buffer
+            if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+                torch.mps.empty_cache()
+            model.to("cpu")
+            try:
+                x_cpu = torch.from_numpy(arr).to("cpu")
+                raw_events = _transcribe_model_with_progress(
+                    model, x_cpu, duration_sec, on_chunk, sync_mps=False
+                )
+                active_device = "cpu"
+            finally:
+                model.to(device)
 
     notes: list[PerformedNote] = []
     pedals: list[PerformedPedal] = []
@@ -330,4 +360,4 @@ def transcribe_audio_neural(
     pedals.sort(key=lambda p: p.onset_sec)
     if not notes:
         return None
-    return notes, pedals, duration_sec, f"TransKun v2 ({device.upper()})"
+    return notes, pedals, duration_sec, f"TransKun v2 ({active_device.upper()})"

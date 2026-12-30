@@ -780,3 +780,51 @@ def test_concert_engraving_standards() -> None:
         (5.0, 3.0, 53, 74.0, None),       # m.2 plunges to F3 (< C5)!
     ]
     assert _plan_rh_ottava(plunging_rh, beats_per_bar=4, measure_count=2) == []
+
+    # 8. Pickup / anacrusis alignment, exposition key disambiguation, LH treble clef >= G3, and YouTube metadata
+    from services.mir_worker.audio_drafter import _estimate_key_signature, _plan_lh_clefs
+    from services.mir_worker.sheet_metadata import heuristic_clean_sheet_metadata
+
+    # High-register LH chord progression ([G3, B3, D4, F#4]) opens cleanly in Treble Clef
+    high_lh_chords = [
+        (0.0, 2.0, 55, 72.0, None),
+        (0.0, 2.0, 59, 72.0, None),
+        (0.0, 2.0, 62, 72.0, None),
+        (0.0, 2.0, 66, 72.0, None),
+        (4.0, 2.0, 57, 72.0, None),
+        (4.0, 2.0, 60, 72.0, None),
+        (4.0, 2.0, 64, 72.0, None),
+        (4.0, 2.0, 67, 72.0, None),
+    ]
+    lh_init_tr, _ = _plan_lh_clefs(high_lh_chords, beats_per_bar=4, measure_count=2)
+    assert lh_init_tr is True
+
+    # Modulating piece (pure C minor opening -> C major / D minor second half) preserves opening C minor key
+    mod_cm: list[PerformedNote] = []
+    tc = 0.0
+    for _ in range(5):
+        for mv in [48, 55, 60, 63, 67, 68, 70, 67, 65, 63, 62, 60]:
+            mod_cm.append(PerformedNote(midi=mv, onset_sec=tc, offset_sec=tc + 0.4, velocity=76.0))
+            tc += 0.45
+    for _ in range(5):
+        for mv in [50, 57, 62, 65, 69, 67, 64, 60, 62, 65, 69, 62]:
+            mod_cm.append(PerformedNote(midi=mv, onset_sec=tc, offset_sec=tc + 0.4, velocity=76.0))
+            tc += 0.45
+    assert _estimate_key_signature(mod_cm).name == "C minor"
+
+    # Standard YouTube "Artist - Song | Jazz Piano Cover + Sheet" parses song title and artist cleanly
+    yt_meta = heuristic_clean_sheet_metadata(
+        "Artist Name - Autumn Song | Jazz Piano Cover + Sheet",
+        channel="Solo Pianist",
+        platform="youtube",
+    )
+    assert yt_meta.title == "Autumn Song"
+    assert yt_meta.composer == "Artist Name"
+    assert yt_meta.credit_line == "Artist Name · arr. Solo Pianist"
+
+    yt_quoted = heuristic_clean_sheet_metadata(
+        "'Evening Star' Version 2.0 OST | Piano + Sheet",
+        channel="Solo Pianist",
+        platform="youtube",
+    )
+    assert yt_quoted.title == "Evening Star"

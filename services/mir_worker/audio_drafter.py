@@ -328,14 +328,15 @@ def _estimate_key_signature(notes: list[PerformedNote]) -> key.Key:
         analyzed = s.analyze("key")
         if isinstance(analyzed, key.Key):
             chosen = analyzed
-            # If the piece is long enough to modulate, check if the opening ~28% strongly establishes
-            # the parallel major/minor key (same tonic pitch class, much higher correlation).
+            # If the piece is long enough to modulate (e.g. opening in C minor then modulating to C major
+            # or D minor in the second half), check whether the opening ~30% strongly establishes its own
+            # tonic key with substantially higher correlation than the modulated global average.
             if len(notes) >= 40:
                 t0 = min(n.onset_sec for n in notes)
                 t1 = max(n.offset_sec for n in notes)
                 span = max(1.0, t1 - t0)
                 if span >= 35.0:
-                    cutoff = t0 + min(35.0, span * 0.28)
+                    cutoff = t0 + min(35.0, span * 0.30)
                     open_notes = [n for n in notes if n.onset_sec <= cutoff]
                     if len(open_notes) >= 24:
                         s_open = stream.Stream()
@@ -345,8 +346,6 @@ def _estimate_key_signature(notes: list[PerformedNote]) -> key.Key:
                         k_open = s_open.analyze("key")
                         if (
                             isinstance(k_open, key.Key)
-                            and k_open.tonic.pitchClass == analyzed.tonic.pitchClass
-                            and k_open.mode != analyzed.mode
                             and k_open.correlationCoefficient >= 0.85
                             and k_open.correlationCoefficient > analyzed.correlationCoefficient + 0.05
                         ):
@@ -1037,7 +1036,11 @@ def _track_beats_and_downbeats_dp(
 
     dp = np.full((m_states, n_frames), -1e12, dtype=np.float64)
     back = np.full((m_states, n_frames), -1, dtype=np.int32)
-    dp[0, 0] = state_score[0, 0] + 10.0
+    # Allow pieces to start either on a downbeat (state 0, gentle +4.0 prior) OR on a pickup/anacrusis
+    # beat (states 1..m_states-1) when harmonic bass drops & pedals consistently land on another phase.
+    dp[0, 0] = state_score[0, 0] + 4.0
+    for s_init in range(1, m_states):
+        dp[s_init, 0] = state_score[s_init, 0]
 
     # Precompute prefix sum of attack group frames so DP can distinguish a genuine rubato beat
     # (0 or 1 interior attack) from mistakenly stretching 1 beat across >=2 interior 8th-note attacks.
@@ -1088,11 +1091,19 @@ def _track_beats_and_downbeats_dp(
     ct_f = win_lo + (bf % sub.shape[1])
 
     beats_out: list[float] = []
+    start_state = 0
     while ct_f >= 0:
         beats_out.append(t_start + ct_f / fps)
+        start_state = cm
         ct_f = int(back[cm, ct_f])
         cm = (cm - 1) % m_states
     beats_out.reverse()
+    # If the piece opens with a pickup/anacrusis (start_state > 0), prepend virtual leading beats
+    # for Measure 1 so the first true harmonic downbeat lands squarely on Measure 2 Beat 1.
+    if start_state > 0 and len(beats_out) >= 2:
+        lead_dt = max(0.25, min(1.5, beats_out[1] - beats_out[0]))
+        prefix = [beats_out[0] - (start_state - k) * lead_dt for k in range(start_state)]
+        beats_out = prefix + beats_out
     return beats_out
 
 
@@ -1874,7 +1885,11 @@ def _plan_lh_clefs(
 
     def _is_comfortable_treble_bar(m_num: int) -> bool:
         ps = bar_pitches[m_num]
-        return min(ps) >= 60 and max(ps) >= 67
+        # Elaine Gould p. 306: Treble clef is comfortable down to G3 (55) when the chord/phrase
+        # sits around middle C or higher (median >= C4, top >= F#4) rather than stacking ledger lines above bass.
+        return (min(ps) >= 60 and max(ps) >= 67) or (
+            min(ps) >= 55 and statistics.median(ps) >= 60 and max(ps) >= 66
+        )
 
     def _is_extreme_bass_ledger_bar(m_num: int) -> bool:
         ps = bar_pitches[m_num]
@@ -1882,7 +1897,7 @@ def _plan_lh_clefs(
 
     def _needs_bass_return(m_num: int) -> bool:
         ps = bar_pitches[m_num]
-        return min(ps) < 58 or (min(ps) < 60 and statistics.median(ps) < 64)
+        return min(ps) < 53 or (min(ps) < 58 and statistics.median(ps) < 60)
 
     # 1. Opening clef: open in Treble only if the initial non-empty phrase genuinely lives in treble register
     first_idx = 0
