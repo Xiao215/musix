@@ -1336,7 +1336,10 @@ export function App() {
 
       <div className="workspace-with-ai">
         <div className="workspace-main-slot">
-          <div key={view} className="page-transition">
+          <div
+            key={view === "sheet" || view === "practice" ? "piece" : view}
+            className="page-transition"
+          >
           {/* VIEW 1 & 2: MY SHEETS VAULT & UNIFIED IMPORT MUSIC */}
           {(view === "library" || view === "import") && (
             <SheetStudioView
@@ -1388,11 +1391,15 @@ export function App() {
             />
           )}
 
-          {/* VIEW 2: SHEET VIEW (Engraved Score Reading with Slim Sticky Left Side Rail) */}
-          {view === "sheet" && (
+          {/* UNIFIED PIECE WORKSPACE (Score Reading + Practice & Rating — zero layout shift between modes) */}
+          {(view === "sheet" || view === "practice") && (
             <main className="sheet-page-container">
               {activeWork && activeEdition ? (
-                <div className="sheet-workspace-grid">
+                <div
+                  className={`sheet-workspace-grid ${
+                    view === "practice" && currentReport ? "with-review" : ""
+                  }`}
+                >
                   <aside className="sheet-side-rail" aria-label="Sheet controls">
                     <button
                       type="button"
@@ -1407,8 +1414,8 @@ export function App() {
                       <button
                         type="button"
                         role="tab"
-                        aria-selected
-                        className="sheet-rail-seg-btn active"
+                        aria-selected={view === "sheet"}
+                        className={`sheet-rail-seg-btn ${view === "sheet" ? "active" : ""}`}
                         onClick={() => setView("sheet")}
                       >
                         <FileMusic size={14} />
@@ -1417,14 +1424,91 @@ export function App() {
                       <button
                         type="button"
                         role="tab"
-                        aria-selected={false}
-                        className="sheet-rail-seg-btn"
+                        aria-selected={view === "practice"}
+                        className={`sheet-rail-seg-btn ${view === "practice" ? "active" : ""}`}
                         onClick={() => setView("practice")}
                       >
                         <AudioWaveform size={14} />
                         Practice
                       </button>
                     </div>
+
+                    {/* Practice capture tools live cleanly inside the same rail — zero sheet jump! */}
+                    {view === "practice" && (
+                      <div className="sheet-rail-section sheet-rail-practice">
+                        <div className="sheet-rail-label">Record & Rate</div>
+                        <button
+                          type="button"
+                          className={`btn btn-sm sheet-rail-action ${
+                            capture.isRecordingMic ? "btn-record" : "btn-primary"
+                          }`}
+                          onClick={handleMicToggle}
+                          disabled={analyzing || capture.isRecordingMidi}
+                        >
+                          {capture.isRecordingMic ? <Square size={13} /> : <Mic size={13.5} />}
+                          {capture.isRecordingMic
+                            ? `Stop (${formatClock(capture.elapsedSec)})`
+                            : "Record Mic"}
+                        </button>
+
+                        <button
+                          type="button"
+                          className={`btn btn-sm sheet-rail-action ${
+                            capture.isRecordingMidi ? "btn-record" : ""
+                          }`}
+                          onClick={handleMidiToggle}
+                          disabled={analyzing || capture.isRecordingMic}
+                          title={
+                            capture.midiInputs.length > 0
+                              ? `Connected MIDI: ${capture.midiInputs.join(", ")}`
+                              : "Connect USB or Bluetooth MIDI piano"
+                          }
+                        >
+                          {capture.isRecordingMidi ? <Square size={13} /> : <Keyboard size={13.5} />}
+                          {capture.isRecordingMidi
+                            ? `Stop MIDI (${capture.midiEventCount})`
+                            : capture.midiInputs.length > 0
+                            ? "Record MIDI"
+                            : "MIDI Piano"}
+                        </button>
+
+                        <button
+                          type="button"
+                          className="btn btn-sm sheet-rail-action"
+                          onClick={() => audioFileInputRef.current?.click()}
+                          disabled={analyzing || capture.isRecordingMic}
+                        >
+                          <FileAudio size={13.5} />
+                          Upload Take
+                        </button>
+                        <input
+                          ref={audioFileInputRef}
+                          type="file"
+                          accept=".wav,.webm,.mp3,.m4a,.ogg,.mid,.midi"
+                          style={{ display: "none" }}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) void handleAudioFileUpload(f);
+                            e.target.value = "";
+                          }}
+                        />
+
+                        {analyzing ? (
+                          <div className="sheet-rail-status">
+                            <Loader2 size={13} className="spin" />
+                            <span>Analyzing take...</span>
+                          </div>
+                        ) : !currentReport ? (
+                          <button
+                            type="button"
+                            className="sheet-rail-sample-link"
+                            onClick={() => void handleDemoTake()}
+                          >
+                            Try a sample take
+                          </button>
+                        ) : null}
+                      </div>
+                    )}
 
                     {activeWork.editions.length > 1 && (
                       <div className="sheet-rail-section">
@@ -1506,178 +1590,6 @@ export function App() {
                             onClick={() => {
                               setAudioError(null);
                               setConcertSamplerFailed(false);
-                              void playGrandAt(playTime);
-                            }}
-                          >
-                            <RefreshCw size={12} />
-                            Retry Audio
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-icon"
-                            aria-label="Dismiss audio error"
-                            onClick={() => setAudioError(null)}
-                          >
-                            <X size={13} />
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Engraved Sheet Music starting right at the top with Sleek Sticky Top Playback Bar */}
-                    <ScoreViewer
-                      workTitle={activeWork.title}
-                      composer={activeWork.composer}
-                      edition={activeEdition}
-                      musicXml={musicXml}
-                      loadingXml={loadingXml}
-                      zoom={scoreZoom}
-                      fullscreen={scoreFullscreen}
-                      onToggleFullscreen={() => setScoreFullscreen((v) => !v)}
-                      topBar={renderTopPlaybackBar(false)}
-                      playTime={playTime}
-                      isPlaying={isPlaying}
-                      measureTimings={previewPlan?.measureTimings}
-                      onSeekTime={(sec) => handleScrub(sec)}
-                    />
-                  </div>
-                </div>
-              ) : (
-                <div className="surface-panel empty-state">
-                  <p>Select a sheet from your vault or import a MusicXML / MIDI score.</p>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => setView("library")}
-                  >
-                    <BookOpen size={14} />
-                    Open My Sheets
-                  </button>
-                </div>
-              )}
-            </main>
-          )}
-
-          {/* VIEW 3: PRACTICE & RATE (Dedicated Audio Recording, A/B Comparison, 6-Axis Performance Rating) */}
-          {view === "practice" && (
-            <main className="practice-layout">
-              <section className="stage-center">
-                {activeWork && activeEdition ? (
-                  <>
-                    <div className="piece-header" style={{ alignItems: "center" }}>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => setView("library")}
-                        style={{ paddingLeft: 4 }}
-                      >
-                        <ArrowLeft size={14} />
-                        Sheets
-                      </button>
-
-                      <div className="nav-segmented" role="tablist" aria-label="Sheet mode">
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={false}
-                          className="nav-seg-btn"
-                          onClick={() => setView("sheet")}
-                        >
-                          <FileMusic size={13.5} />
-                          Score
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected
-                          className="nav-seg-btn active"
-                          onClick={() => setView("practice")}
-                        >
-                          <AudioWaveform size={13.5} />
-                          Practice
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Capture Action Bar */}
-                    <div className="capture-toolbar">
-                      <div className="capture-actions">
-                        <button
-                          type="button"
-                          className={`btn ${capture.isRecordingMic ? "btn-record" : "btn-primary"}`}
-                          onClick={handleMicToggle}
-                          disabled={analyzing || capture.isRecordingMidi}
-                        >
-                          {capture.isRecordingMic ? <Square size={14} /> : <Mic size={14} />}
-                          {capture.isRecordingMic
-                            ? `Stop Mic (${formatClock(capture.elapsedSec)})`
-                            : "Record Mic"}
-                        </button>
-
-                        <button
-                          type="button"
-                          className={`btn ${capture.isRecordingMidi ? "btn-record" : ""}`}
-                          onClick={handleMidiToggle}
-                          disabled={analyzing || capture.isRecordingMic}
-                          title={
-                            capture.midiInputs.length > 0
-                              ? `Connected MIDI: ${capture.midiInputs.join(", ")}`
-                              : "Connect USB or Bluetooth MIDI piano"
-                          }
-                        >
-                          {capture.isRecordingMidi ? <Square size={14} /> : <Keyboard size={14} />}
-                          {capture.isRecordingMidi
-                            ? `Stop MIDI (${capture.midiEventCount} ev)`
-                            : capture.midiInputs.length > 0
-                            ? "Record MIDI"
-                            : "MIDI"}
-                        </button>
-
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => audioFileInputRef.current?.click()}
-                          disabled={analyzing || capture.isRecordingMic}
-                        >
-                          <FileAudio size={14} />
-                          Upload Audio / MIDI
-                        </button>
-                        <input
-                          ref={audioFileInputRef}
-                          type="file"
-                          accept=".wav,.webm,.mp3,.m4a,.ogg,.mid,.midi"
-                          style={{ display: "none" }}
-                          onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            if (f) void handleAudioFileUpload(f);
-                            e.target.value = "";
-                          }}
-                        />
-
-                        {analyzing && (
-                          <span
-                            className="badge"
-                            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-                          >
-                            <Loader2 size={13} className="spin" />
-                            Analyzing take...
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    {audioError && (
-                      <div className="alert-banner error" role="alert">
-                        <span className="alert-banner-msg">
-                          <AlertCircle size={14} style={{ flexShrink: 0 }} />
-                          <span>{audioError}</span>
-                        </span>
-                        <div className="alert-banner-actions">
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => {
-                              setAudioError(null);
                               if (useGrandSampler) {
                                 void playGrandAt(playTime);
                               } else {
@@ -1700,7 +1612,7 @@ export function App() {
                       </div>
                     )}
 
-                    {/* Score with Sleek Top Playback Bar */}
+                    {/* Persistent Engraved Sheet Music — stays mounted across Score & Practice */}
                     <ScoreViewer
                       workTitle={activeWork.title}
                       composer={activeWork.composer}
@@ -1710,44 +1622,46 @@ export function App() {
                       zoom={scoreZoom}
                       fullscreen={scoreFullscreen}
                       onToggleFullscreen={() => setScoreFullscreen((v) => !v)}
-                      topBar={renderTopPlaybackBar(true)}
+                      topBar={renderTopPlaybackBar(view === "practice")}
                       playTime={playTime}
                       isPlaying={isPlaying}
                       measureTimings={previewPlan?.measureTimings}
                       onSeekTime={(sec) => handleScrub(sec)}
                     />
-                  </>
-                ) : (
-                  <div className="empty-state">
-                    <p>Open a sheet from your vault first to practice and rate your audio.</p>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => setView("library")}
-                    >
-                      <BookOpen size={14} />
-                      Browse My Sheets
-                    </button>
                   </div>
-                )}
-              </section>
 
-              {/* Dedicated 6-Axis Performance Rating & Piano Coach Inspector */}
-              <AnalysisInspector
-                report={currentReport}
-                selectedMeasure={selectedMeasure}
-                onJumpToMeasure={handleJumpToMeasure}
-                onRunByokCoach={handleRunByokCoach}
-                coachingLoading={coachingLoading}
-                coachingError={coachingError}
-                byokConfigured={byokConfigured}
-                analyzing={analyzing}
-                onTrySampleTake={() => void handleDemoTake()}
-                onOpenSettings={() => {
-                  setSettingsInitialTab("ai");
-                  setSettingsOpen(true);
-                }}
-              />
+                  {/* Performance Rating Card appears cleanly beside the sheet once a take is rated */}
+                  {view === "practice" && currentReport && (
+                    <AnalysisInspector
+                      report={currentReport}
+                      selectedMeasure={selectedMeasure}
+                      onJumpToMeasure={handleJumpToMeasure}
+                      onRunByokCoach={handleRunByokCoach}
+                      coachingLoading={coachingLoading}
+                      coachingError={coachingError}
+                      byokConfigured={byokConfigured}
+                      analyzing={analyzing}
+                      onTrySampleTake={() => void handleDemoTake()}
+                      onOpenSettings={() => {
+                        setSettingsInitialTab("ai");
+                        setSettingsOpen(true);
+                      }}
+                    />
+                  )}
+                </div>
+              ) : (
+                <div className="surface-panel empty-state">
+                  <p>Select a sheet from your vault or import a MusicXML / MIDI score.</p>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setView("library")}
+                  >
+                    <BookOpen size={14} />
+                    Open My Sheets
+                  </button>
+                </div>
+              )}
             </main>
           )}
           </div>
