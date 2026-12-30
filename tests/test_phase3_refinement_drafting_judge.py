@@ -233,6 +233,11 @@ def test_audio_drafter_compound_durations_rubato_dp_and_pedal_brackets():
     parsed_ped = parse_score_bytes(pedaled_xml, "pedaled.musicxml")
     assert len(parsed_ped.pedal_marks) >= 3
 
+    # Re-injection is idempotent: the supplied spans replace earlier pedal markings instead of stacking
+    re_pedaled_xml = _inject_musicxml_pedals(pedaled_xml, [(0.0, 8.0)], beats_per_bar=4, measure_count=8)
+    re_types = [el.attrib.get("type") for el in ET.fromstring(re_pedaled_xml).findall(".//direction-type/pedal")]
+    assert re_types == ["start", "stop"]
+
     # Asymmetric tempo elasticity: 16th-note ornament (0.5 + 0.25 + 0.25 + 0.5) inside steady 4/4
     # must NOT cause DP beat compression into a spurious dotted-8th (0.75) + 16th (0.25) artifact.
     from services.mir_worker.audio_drafter import _quantize_notes_adaptive

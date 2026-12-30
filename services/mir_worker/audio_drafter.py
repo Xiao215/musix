@@ -1369,6 +1369,22 @@ def _inject_musicxml_pedals(
     lh_part = parts[-1]  # Left hand / bass staff part (or single 2-staff grand-staff Piano part)
     is_two_staff = (lh_part.findtext(".//attributes/staves") or "").strip() == "2"
 
+    # The supplied spans/taps are the authoritative pedal plan: strip any pre-existing <pedal> markings
+    # from the target part first so re-injection is idempotent and never stacks duplicate or nested
+    # brackets on top of an earlier pass (e.g. pedals already engraved by the drafting pipeline).
+    for m_el in lh_part.findall("measure"):
+        for d_el in list(m_el.findall("direction")):
+            touched = False
+            for dt_el in list(d_el.findall("direction-type")):
+                if dt_el.find("pedal") is not None:
+                    touched = True
+                    for p_el in list(dt_el.findall("pedal")):
+                        dt_el.remove(p_el)
+                    if len(dt_el) == 0:
+                        d_el.remove(dt_el)
+            if touched and d_el.find("direction-type") is None:
+                m_el.remove(d_el)
+
     # First scan each LH measure's non-chord note onset positions so pedal starts/stops never create
     # zero-width stubs on whole-note measures or dangle after the last note of a bar.
     bar_onsets: dict[int, list[float]] = {}
