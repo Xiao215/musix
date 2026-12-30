@@ -10,27 +10,41 @@ jobs:
   verify:
     name: TypeScript, Web Build, Python MIR & Security Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      # pnpm must be on PATH before setup-node: setup-node v5+ auto-enables the
+      # package-manager cache from package.json#packageManager (pnpm).
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
-      - name: Set up pnpm
-        uses: pnpm/action-setup@v4
-
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: "pip"
 
       - name: Install system audio tools
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        timeout-minutes: 15
+        # Bounded retries: a stalled apt mirror previously hung this step for 20+ minutes.
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout 120 apt-get update && \
+               sudo timeout 240 apt-get install -y --no-install-recommends ffmpeg; then
+              exit 0
+            fi
+            echo "apt attempt ${attempt} failed; retrying in 10s"
+            sleep 10
+          done
+          exit 1
 
       - name: Install Node dependencies
         run: pnpm install --frozen-lockfile || pnpm install
