@@ -828,10 +828,10 @@ def test_video_url_allowlist_and_google_auth_tokens():
         "http://www.youtube.com/watch?v=123",
         "https://127.0.0.1/video.mp4",
         "https://evil.example.com/video.mp4",
-        "https://music.youtube.com/@HOYOMiX",
+        "https://music.youtube.com/@example_channel",
         "https://www.youtube.com/channel/UC12345",
         "https://www.youtube.com/playlist?list=PL123",
-        "https://space.bilibili.com/419743655",
+        "https://space.bilibili.com/123456",
     ]:
         with pytest.raises(ValueError):
             validate_video_url(bad)
