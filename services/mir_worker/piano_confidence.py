@@ -198,8 +198,14 @@ def assess_transcription_confidence(
     duration_sec: float,
     audio: np.ndarray | None = None,
     sr: int = 0,
+    symbolic_signals_calibrated: bool = True,
 ) -> PianoConfidenceReport:
-    """Evaluate overall solo-piano extraction confidence combining acoustic & symbolic transcription signals."""
+    """Evaluate overall solo-piano extraction confidence combining acoustic & symbolic transcription signals.
+
+    ``symbolic_signals_calibrated`` must be False when ``notes`` come from a transcriber whose output
+    statistics the symbolic thresholds were not calibrated on (the DSP fallback transcriber); the
+    acoustic pre-screen, note-count and active-audio coverage checks still apply in that case.
+    """
     pre = (
         assess_audio_precheck(audio, sr)
         if audio is not None and sr > 0
@@ -253,15 +259,22 @@ def assess_transcription_confidence(
                     f"Large non-piano sections detected ({round(coverage * 100)}% piano coverage)."
                 )
 
+    # Symbolic note-statistics signals (2-4) are calibrated against the neural (TransKun) transcriber's
+    # output. The DSP fallback transcriber emits harmonic/partial ghost notes that inflate faint-note,
+    # semitone-clash and pitch-scatter rates even on clean solo piano, so those penalties only count
+    # when the notes come from a calibrated transcriber (see `symbolic_signals_calibrated`).
+    sym_penalty = 0.0
+    sym_reasons: list[str] = []
+
     # 2. Low-velocity ghost note fraction (real solo piano is <= 3%; non-piano mixes often > 22%)
     low_vel_frac = sum(1 for n in notes if n.velocity < 34.0) / n_cnt
     metrics["low_vel_frac"] = low_vel_frac
     if low_vel_frac >= 0.30:
-        score -= 34.0
-        reasons.append("High share of faint, uncertain detections typical of non-piano bleed.")
+        sym_penalty += 34.0
+        sym_reasons.append("High share of faint, uncertain detections typical of non-piano bleed.")
     elif low_vel_frac >= 0.16:
-        score -= 14.0
-        reasons.append("Noticeable low-confidence background detections.")
+        sym_penalty += 14.0
+        sym_reasons.append("Noticeable low-confidence background detections.")
 
     # 3. Chromatic semitone clash rate within 60ms attack clusters
     ordered = sorted(notes, key=lambda n: n.onset_sec)
@@ -286,11 +299,11 @@ def assess_transcription_confidence(
     metrics["clash_rate"] = clash_rate
     metrics["max_cluster_size"] = float(max_cluster_size)
     if clash_rate >= 0.12:
-        score -= 32.0
-        reasons.append("Frequent chromatic semitone clusters indicate non-piano orchestral/band interference.")
+        sym_penalty += 32.0
+        sym_reasons.append("Frequent chromatic semitone clusters indicate non-piano orchestral/band interference.")
     elif clash_rate >= 0.05:
-        score -= 14.0
-        reasons.append("Elevated chromatic note clashes suggest overlapping non-piano instruments.")
+        sym_penalty += 14.0
+        sym_reasons.append("Elevated chromatic note clashes suggest overlapping non-piano instruments.")
 
     # 4. Pitch-class diatonic concentration (top-7 pitch classes)
     pc_weights = np.zeros(12, dtype=np.float64)
@@ -299,8 +312,13 @@ def assess_transcription_confidence(
     top7_pc = float(np.sort(pc_weights)[-7:].sum() / max(1e-6, pc_weights.sum()))
     metrics["top7_pc"] = top7_pc
     if n_cnt >= 40 and top7_pc < 0.72:
-        score -= 22.0
-        reasons.append("Pitch distribution is unusually scattered across all 12 pitch classes.")
+        sym_penalty += 22.0
+        sym_reasons.append("Pitch distribution is unusually scattered across all 12 pitch classes.")
+
+    metrics["symbolic_penalty"] = sym_penalty
+    if symbolic_signals_calibrated:
+        score -= sym_penalty
+        reasons.extend(sym_reasons)
 
     score = max(0.0, min(100.0, score))
     should_reject = score < 45.0

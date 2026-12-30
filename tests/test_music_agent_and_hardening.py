@@ -1077,3 +1077,28 @@ async def test_piano_confidence_gate_rejects_full_mix_and_allows_override(agent_
 
 
 
+
+
+def test_piano_confidence_symbolic_penalties_only_apply_to_calibrated_transcriber():
+    from services.mir_worker.models import PerformedNote
+    from services.mir_worker.piano_confidence import assess_transcription_confidence
+
+    # Faint, semitone-clashing, pitch-scattered note output: the signature of non-piano bleed for the
+    # neural transcriber, but also of harmonic ghost notes from the DSP fallback on clean solo piano.
+    notes = [
+        PerformedNote(midi=48 + (i % 12) + d, onset_sec=0.5 * i, offset_sec=0.5 * i + 0.4, velocity=28.0)
+        for i in range(48)
+        for d in (0, 1)
+    ]
+    calibrated = assess_transcription_confidence(notes, 24.0)
+    assert calibrated.should_reject is True
+    assert calibrated.metrics["symbolic_penalty"] > 55.0
+
+    uncalibrated = assess_transcription_confidence(notes, 24.0, symbolic_signals_calibrated=False)
+    assert uncalibrated.should_reject is False
+    assert uncalibrated.level == "high"
+    assert uncalibrated.metrics["symbolic_penalty"] == calibrated.metrics["symbolic_penalty"]
+
+    # Note-count floor still applies regardless of transcriber calibration
+    too_few = assess_transcription_confidence(notes[:2], 24.0, symbolic_signals_calibrated=False)
+    assert too_few.should_reject is True

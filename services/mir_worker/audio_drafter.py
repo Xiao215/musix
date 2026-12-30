@@ -2237,7 +2237,11 @@ def draft_score_from_audio(
 
         if decoded_audio is not None and decoded_sr > 0 and notes:
             post_conf = assess_transcription_confidence(
-                notes, duration_sec, audio=decoded_audio, sr=decoded_sr
+                notes,
+                duration_sec,
+                audio=decoded_audio,
+                sr=decoded_sr,
+                symbolic_signals_calibrated=neural_res is not None,
             )
             confidence_dict = post_conf.to_dict()
             _emit({"type": "confidence", "confidence": confidence_dict})
